@@ -117,6 +117,12 @@
       return p.get('t')||'ai-ml';
     }
 
+    // HTML 转义：title/description 走 textContent，topic 拼 innerHTML 前必须转义
+    function esc(s){
+      return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+        .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    }
+
     var topic=getTopic(),indexData=null,activeFile=null;
 
     function renderSidebar(){
@@ -140,19 +146,19 @@
 
       main.innerHTML='<div class="loading-wrap">加载中...</div>';
 
-      fetch('content/'+topic+'/'+file)
+      fetch('content/'+encodeURIComponent(topic)+'/'+file)
         .then(function(r){if(!r.ok)throw Error('Not found');return r.text();})
         .then(function(t){main.innerHTML=marked.parse(t);})
         .catch(function(){main.innerHTML='<div class="loading-wrap" style="color:#e06060;">⚠ 文章加载失败，请检查网络后重试</div>';});
 
       // Update URL hash
       if(window.history.replaceState){
-        window.history.replaceState(null,'','topic.html?t='+topic+'#'+file);
+        window.history.replaceState(null,'','topic.html?t='+encodeURIComponent(topic)+'#'+file);
       }
     }
 
     // Init
-    fetch('content/'+topic+'/index.json')
+    fetch('content/'+encodeURIComponent(topic)+'/index.json')
       .then(function(r){if(!r.ok)throw Error('Topic not found');return r.json();})
       .then(function(d){
         indexData=d;
@@ -171,7 +177,7 @@
       })
       .catch(function(){
         topicTitle.textContent='专题未找到';
-        main.innerHTML='<div class="loading-wrap" style="color:#e06060;">⚠ 专题「'+topic+'」不存在<br><br><a href="index.html" style="color:#a78bfa;">← 返回首页</a></div>';
+        main.innerHTML='<div class="loading-wrap" style="color:#e06060;">⚠ 专题「'+esc(topic)+'」不存在<br><br><a href="index.html" style="color:#a78bfa;">← 返回首页</a></div>';
       });
 
     // Keyboard: left/right to switch articles

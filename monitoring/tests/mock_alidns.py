@@ -200,13 +200,14 @@ class MockAlidns(object):
     # ------------------------------------------------------------------ 故障注入
 
     def set_fault(self, action, code=None, message=None, http_status=400,
-                  mode=None, timeout=None, rr=None, count=1):
-        """注入故障。action=None 表示匹配所有 Action；count=None 表示持续到 clear_faults()。"""
+                  mode=None, timeout=None, rr=None, count=1, rtype=None):
+        """注入故障。action=None 表示匹配所有 Action；count=None 表示持续到 clear_faults()。
+        rtype 可按记录类型过滤（如只让写 A 失败，用于验证 CNAME 回滚路径）。"""
         with self._lock:
             self._faults.append({
                 "action": action, "code": code, "message": message,
                 "http_status": http_status, "mode": mode, "timeout": timeout,
-                "rr": rr, "remaining": count,
+                "rr": rr, "rtype": rtype, "remaining": count,
             })
 
     def clear_faults(self):
@@ -221,6 +222,9 @@ class MockAlidns(object):
                     continue
                 if fault["rr"] is not None and params.get("RR") != fault["rr"] \
                         and params.get("RRKeyWord") != fault["rr"]:
+                    continue
+                ft = fault.get("rtype")
+                if ft is not None and (params.get("Type") or "").upper() != str(ft).upper():
                     continue
                 remaining = fault["remaining"]
                 if remaining is not None:
@@ -366,6 +370,12 @@ class MockAlidns(object):
                 if (rec["RR"], rec["Type"].upper(), rec["Line"], rec["Value"]) == (rr, rtype, line, value):
                     raise MockApiError("DomainRecordDuplicate",
                                        "The DNS record already exists.", 400)
+                # 真实阿里云行为：同 RR+Line 不允许 CNAME 与 A 并存
+                # （2026-09-12 演练缺陷 #3；2026-11-28 由 starkeeper restore 顺序缺陷复现）
+                if (rec["RR"], rec["Line"]) == (rr, line) \
+                        and {rec["Type"].upper(), rtype} == {"A", "CNAME"}:
+                    raise MockApiError("DomainRecordConflict",
+                                       "The DNS record conflicts with an existing record.", 400)
         rid = self.add_record(rr, rtype, line, value, ttl)
         return {"RequestId": _request_id(), "RecordId": rid}
 

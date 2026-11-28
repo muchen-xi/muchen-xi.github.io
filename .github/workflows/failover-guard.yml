@@ -12,17 +12,28 @@ jobs:
   guard:
     runs-on: ubuntu-latest
     steps:
-      - name: 检查上次例行容灾监控是否被放弃
+      - name: 检查上次例行容灾监控是否被放弃或已空窗
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          LAST=$(gh api "repos/${{ github.repository }}/actions/workflows/failover-monitor.yml/runs?per_page=1" --jq '.workflow_runs[0]')
+          # 取最近一条「已完成」的 run（运行中的 run 不能当作新鲜度基准）
+          LAST=$(gh api "repos/${{ github.repository }}/actions/workflows/failover-monitor.yml/runs?per_page=10" \
+            --jq '[.workflow_runs[] | select(.status=="completed")][0]')
           EVENT=$(echo "$LAST" | jq -r '.event')
           CONCL=$(echo "$LAST" | jq -r '.conclusion')
-          echo "上次运行: event=$EVENT conclusion=$CONCL"
-          # 只对 schedule 触发的失败/取消补检（runner 不可用、任务被放弃）；
-          # 补检本身是 workflow_dispatch，失败不再重补，避免死循环
-          if [ "$EVENT" = "schedule" ] && { [ "$CONCL" = "failure" ] || [ "$CONCL" = "cancelled" ]; }; then
+          LAST_TS=$(echo "$LAST" | jq -r '.created_at')
+          echo "上次运行: event=$EVENT conclusion=$CONCL created_at=$LAST_TS"
+          AGE=$(( $(date -u +%s) - $(date -u -d "$LAST_TS" +%s) ))
+          echo "距上次运行: ${AGE}s"
+          # 1) 空窗优先：GitHub schedule 会被大量吞掉，最近一条成功也可能是数小时前。
+          #    阈值 600s = 2 × 300s 例行周期；超过即补检一次。
+          # 2) 原逻辑：schedule 失败/取消（runner 不可用、任务被放弃）也补检。
+          # 补检本身是 workflow_dispatch，失败不再重补，避免死循环。
+          if [ "$AGE" -gt 600 ]; then
+            echo "→ 例行检查已 ${AGE}s 未运行（cron 被吞/无 run），触发补检"
+            gh api "repos/${{ github.repository }}/actions/workflows/failover-monitor.yml/dispatches" \
+              -f ref=main -f 'inputs[compensate]=true'
+          elif [ "$EVENT" = "schedule" ] && { [ "$CONCL" = "failure" ] || [ "$CONCL" = "cancelled" ]; }; then
             echo "→ 例行检查被放弃（runner 不可用），触发补检"
             gh api "repos/${{ github.repository }}/actions/workflows/failover-monitor.yml/dispatches" \
               -f ref=main -f 'inputs[compensate]=true'

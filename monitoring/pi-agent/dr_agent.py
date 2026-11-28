@@ -24,6 +24,9 @@
     ts/who/dir，绝不把当前（可能被攻击的）记录当恢复目标（缺陷 1）。
   - 会签板：每轮写 _dr-pi（含 temp/up），读 _dr-snap 与 _dr-gh（peer 判定）。
   - 时钟防线：Pi Zero W 无 RTC，用 HTTP Date 头校时，偏差超限拒绝一切 DNS 写。
+  - 阿里云 API 抗抖动（2026-10-06）：读调用对超时/5xx 重试 3 次（≈30s 自愈窗口），
+    "阿里云 API 异常"告警需连续 2 轮完整探测仍失败才发；4xx（签名/鉴权/时钟）
+    重试无解 → 不重试、立即告警。AddDomainRecord 不重试（避免重复记录）。
   - SMTP 告警 + 每日 08:00 心跳邮件；同类告警 30 分钟节流。
     发件账号支持"主 → 备"两个（现网：萌邮 mail.gov.moe 主发、QQ 兜底），
     主账号发不出去时自动改备用账号再试一次。
@@ -138,6 +141,15 @@ ALERT_THROTTLE_SECONDS = 1800
 HEARTBEAT_HOUR = 8
 CLOCK_CHECK_SECONDS = 1800
 
+# 阿里云 API 抗抖动（2026-10-06）
+# 家宽侧偶发瞬断：同一天里连 GitHub 会签板读也会超时，而阿里云侧完全正常——此前
+# 单次 urlopen 超时就直接发"阿里云 API 异常"邮件，用户侧看到的就是"一直报 API 错误"。
+# 现在两层兜底：① 调用侧对瞬时故障重试（3 次尝试 ≈ 30s 自愈窗口）；
+# ② 告警侧要求连续 N 轮完整探测仍失败才发信（4xx 是确定性失败，立即发，不等）。
+API_MAX_ATTEMPTS = 3
+API_RETRY_DELAY_SECONDS = 2.0
+API_ERROR_ALERT_STREAK = 2
+
 CURL_BIN = shutil.which("curl")
 
 # 全部配置项及默认值（KEY=VALUE，来自 /etc/dr-agent.env 或进程环境变量）
@@ -162,6 +174,7 @@ DEFAULT_CONFIG = {
     "DR_SWITCH_ENABLED": "1",
     "DR_LIGHT_PROBE": "curl",
     "DR_ALERT_ENABLED": "1",
+    "DR_HEARTBEAT_ENABLED": "1",   # 0 = 不发每日 08:00 心跳邮件（已搬到 ECS 日报）
     "DR_DRY_RUN": "0",
     "SMTP_SERVER": "smtp.qiye.aliyun.com",
     "SMTP_PORT": "465",
@@ -188,7 +201,16 @@ class ConfigError(Exception):
 
 
 class AliError(Exception):
-    """阿里云 API 调用失败（含 HTTP 错误体摘要）。"""
+    """阿里云 API 调用失败（含 HTTP 错误体摘要）。
+
+    fatal=True：确定性失败（4xx=签名/鉴权/参数/时钟），重发同样的请求还是同样的结果，
+    重试只会拖慢告警 → 不重试、允许立即告警。
+    fatal=False：传输层瞬时故障（超时/连接重置/5xx），已在 call() 内部重试兜底。
+    """
+
+    def __init__(self, message, fatal=False):
+        Exception.__init__(self, message)
+        self.fatal = fatal
 
 
 # ─────────────────────────── 时间 / 判定小工具 ───────────────────────────
@@ -380,6 +402,7 @@ def load_config(path, explicit=False, state_dir=None):
         "switch_enabled": _bool_or(values.get("DR_SWITCH_ENABLED"), True),
         "light_probe": (values.get("DR_LIGHT_PROBE", "curl") or "curl").strip().lower(),
         "alert_enabled": _bool_or(values.get("DR_ALERT_ENABLED"), True),
+        "heartbeat_enabled": _bool_or(values.get("DR_HEARTBEAT_ENABLED"), True),
         "dry_run": _bool_or(values.get("DR_DRY_RUN"), False),
         # 发件账号列表（主 → 备）；smtp_server/username/password 是"主账号"的别名，
         # 供自检与状态展示使用（未配置任何账号时保持旧的默认值语义）。
@@ -407,12 +430,17 @@ def has_credentials(cfg):
 class AliDNS(object):
     """阿里云 DNS OpenAPI 极简客户端（纯标准库，签名方式沿用仓库脚本）。"""
 
-    def __init__(self, key_id, key_secret, region="cn-hangzhou", timeout=10):
+    def __init__(self, key_id, key_secret, region="cn-hangzhou", timeout=10,
+                 max_attempts=API_MAX_ATTEMPTS):
         self.key_id = key_id
         self.key_secret = key_secret
         self.region = region or "cn-hangzhou"
         self.timeout = timeout
         self.endpoint = "https://alidns.%s.aliyuncs.com/" % self.region
+        self.max_attempts = max(1, int(max_attempts))
+        # 调用统计：瞬时失败与确定性失败分开计数。run_tick 取本轮差值 → 告警判定
+        # （瞬时失败可自愈、只计数；确定性失败立即告警）。
+        self.stats = {"calls": 0, "retries": 0, "transient": 0, "fatal": 0}
         # 测试接缝（仅供离线 mock，生产环境不得设置 ALI_ENDPOINT）：
         # 覆盖默认端点，如 ALI_ENDPOINT=http://127.0.0.1:8899/
         override = (os.environ.get("ALI_ENDPOINT") or "").strip()
@@ -426,7 +454,18 @@ class AliDNS(object):
     def _enc(s):
         return urllib.parse.quote(str(s), safe="~")
 
-    def call(self, action, **extra):
+    def call(self, action, retry=True, **extra):
+        """一次 API 调用；retry 时对**瞬时**故障重试（默认开）。
+
+        只对"重发一次就可能成功"的失败重试：超时 / 连接重置 / 5xx。家宽瞬断是这类
+        节点的常态，单次失败没有信息量（2026-10-06：正是它让"阿里云 API 异常"刷屏）。
+        4xx（签名/鉴权/参数/时钟）是确定性失败：重试拿到的是同一个 4xx，只会把告警
+        推迟约 30s，因此直接抛出并标 fatal。
+
+        `retry=False` 用于**非幂等写**（AddDomainRecord）：超时可能发生在服务端已落库
+        之后，重发会造出重复记录（对 www 的 A 记录就是多出一个 IP）。update/delete
+        按 RecordId 操作，重发安全。
+        """
         params = {
             "Format": "JSON",
             "Version": "2015-01-09",
@@ -443,25 +482,40 @@ class AliDNS(object):
         sig = hmac.new((self.key_secret + "&").encode(), string_to_sign.encode(), hashlib.sha1).digest()
         qs += "&Signature=" + self._enc(base64.b64encode(sig).decode())
         url = self.endpoint + "?" + qs
-        try:
-            with urllib.request.urlopen(url, timeout=self.timeout) as resp:
-                if self.clock is not None:
-                    # 顺手用 API 响应头校时（失败静默，不影响调用）
-                    try:
-                        self.clock.update_from_headers(
-                            {k.lower(): v for k, v in resp.headers.items()})
-                    except Exception:
-                        pass
-                return json.load(resp)
-        except urllib.error.HTTPError as e:
-            body = ""
+        attempts = self.max_attempts if retry else 1
+        for attempt in range(1, attempts + 1):
+            self.stats["calls"] += 1
             try:
-                body = e.read().decode("utf-8", "replace")
-            except Exception:
-                pass
-            raise AliError("HTTP %s: %s" % (e.code, body[:240]))
-        except Exception as e:
-            raise AliError("%s" % e)
+                with urllib.request.urlopen(url, timeout=self.timeout) as resp:
+                    if self.clock is not None:
+                        # 顺手用 API 响应头校时（失败静默，不影响调用）
+                        try:
+                            self.clock.update_from_headers(
+                                {k.lower(): v for k, v in resp.headers.items()})
+                        except Exception:
+                            pass
+                    return json.load(resp)
+            except urllib.error.HTTPError as e:
+                body = ""
+                try:
+                    body = e.read().decode("utf-8", "replace")
+                except Exception:
+                    pass
+                # 429（限流）与 5xx 属服务端瞬时状态，重试有意义；其余 4xx 不重试
+                # （SignatureDoesNotMatch / InvalidTimeStamp / Forbidden 等重试无解）
+                err = AliError("HTTP %s: %s" % (e.code, body[:240]),
+                               fatal=(e.code < 500 and e.code != 429))
+            except Exception as e:
+                # 超时 / 连接重置 / 响应读到一半断开 / 非法 JSON —— 一律按瞬时故障处理
+                err = AliError("%s" % e)
+            self.stats["fatal" if err.fatal else "transient"] += 1
+            if err.fatal or attempt >= attempts:
+                raise err
+            self.stats["retries"] += 1
+            LOG.warning("↻ 阿里云 API %s 失败（%s；第 %d/%d 次）→ %.0fs 后重试",
+                        action, err, attempt, attempts, API_RETRY_DELAY_SECONDS)
+            time.sleep(API_RETRY_DELAY_SECONDS)
+        raise AliError("重试耗尽：%s" % action)   # 循环必然 return 或 raise，仅静态兜底
 
     def records(self, rr=None, rtype=None, line=None, page_size=100):
         """查询记录（服务端只按 RR/类型模糊匹配，客户端精确过滤；Line 本地过滤更稳）。"""
@@ -491,7 +545,8 @@ class AliDNS(object):
         return out
 
     def add(self, rr, rtype, value, line="default", ttl=RECORD_TTL):
-        return self.call("AddDomainRecord", DomainName=DOMAIN, RR=rr, Type=rtype,
+        # retry=False：非幂等，超时重发可能造重复记录（见 call 的 docstring）
+        return self.call("AddDomainRecord", retry=False, DomainName=DOMAIN, RR=rr, Type=rtype,
                          Value=value, Line=line, TTL=ttl)
 
     def update(self, record_id, rr, rtype, value, line="default", ttl=RECORD_TTL):
@@ -1200,6 +1255,12 @@ def peer_verdict(gh, max_age):
     """契约第三节 peer 语义（本地实现，用于恢复闸门）。"""
     if not gh:
         return "absent"
+    # 2026-11-28：写入方可以在心跳里声明自己的真实写入周期 ma（秒）。
+    # GitHub schedule 被限流到每天数次，固定 1200s 会让 _dr-gh 长期恒为 stale、
+    # 恢复闸门条件 3 形同虚设。取 max(默认, ma) 但设 12h 上界，避免把陈旧判成新鲜。
+    ma = gh.get("ma")
+    if isinstance(ma, (int, float)) and ma > 0:
+        max_age = min(max(max_age, int(ma)), 43200)
     ts_epoch = parse_iso_epoch(gh.get("ts"))
     if ts_epoch is None:
         return "stale"
@@ -1212,27 +1273,34 @@ def peer_verdict(gh, max_age):
 
 
 def trim_snap_value(payload):
-    """快照长度裁剪（契约 2.2：先删 starkeeper → 数组截到 2 → 截到 1）。"""
+    """快照长度裁剪：三个数组各截到 2 → 各截到 1 → 仍超长才最后删 starkeeper。
+
+    2026-11-28 修复：旧顺序先删 starkeeper，5 IP/线时必然丢掉 starkeeper 恢复目标
+    （2026-11-17 事故根因：切换后 starkeeper 永远无法自动恢复）。
+    """
     def dump(p):
         return json.dumps(p, separators=(",", ":"), ensure_ascii=False)
 
     text = dump(payload)
     if len(text.encode("utf-8")) <= MAX_TXT_BYTES:
         return text
-    p = dict(payload)
-    p.pop("starkeeper", None)
-    text = dump(p)
-    if len(text.encode("utf-8")) <= MAX_TXT_BYTES:
-        return text
     for keep in (2, 1):
-        p2 = dict(p)
-        for key in ("www", "www_oversea"):
+        p2 = dict(payload)
+        for key in ("www", "www_oversea", "starkeeper"):
             if isinstance(p2.get(key), list):
                 p2[key] = p2[key][:keep]
         text = dump(p2)
         if len(text.encode("utf-8")) <= MAX_TXT_BYTES:
             return text
-    # 极端兜底：只保留 www 的第一个 IP（仍保证 JSON 合法）
+    # 最后兜底才牺牲 starkeeper（保持 JSON 合法）
+    p = {k: v for k, v in payload.items() if k != "starkeeper"}
+    for key in ("www", "www_oversea"):
+        if isinstance(p.get(key), list):
+            p[key] = p[key][:1]
+    text = dump(p)
+    if len(text.encode("utf-8")) <= MAX_TXT_BYTES:
+        return text
+    # 极端兜底：每个数组只保留第一个值
     p3 = dict(p)
     for key in list(p3.keys()):
         if key not in ("v", "ts", "who", "dir"):
@@ -1905,30 +1973,64 @@ def starkeeper_to_backup(ctx):
 
 
 def starkeeper_to_restore(ctx, ips):
-    """starkeeper default → A 记录（先写后删：写回失败时 CNAME 保持不动，线路仍可用）。"""
+    """starkeeper default → A 记录。
+
+    2026-11-28 修复：阿里云拒绝在已有 CNAME 的线路上写 A（DomainRecordConflict），
+    旧顺序「先写 A 再删 CNAME」在纯 backup 态必然失败 → starkeeper 永远恢复不了。
+    正确顺序（与 starkeeper_dns.cmd_restore 一致）：先删 default CNAME，立即写 A；
+    写 A 失败则回滚 CNAME，结束状态绝不为零记录。
+    """
     ali = ctx.ali
     c_recs = ali.records("starkeeper", "CNAME", "default")
     a_recs = ali.records("starkeeper", "A", "default")
     if not c_recs and sorted(r["value"] for r in a_recs) == sorted(ips):
         return False
-    # 1) 先把 A 写回（已有则 update、不足则 add；多余的最后删）
+
+    if not c_recs:
+        # 已是纯 A 线路：只做收敛
+        return _converge_starkeeper_a(ctx, ips, a_recs)
+
+    c_values = [r["value"] for r in c_recs]
     try:
-        for i, ip in enumerate(ips):
-            if i < len(a_recs):
-                ali.update(a_recs[i]["id"], "starkeeper", "A", ip, "default", RECORD_TTL)
-            else:
-                ali.add("starkeeper", "A", ip, "default", RECORD_TTL)
-        for extra in a_recs[len(ips):]:
-            ali.delete(extra["id"])
+        for rec in c_recs:
+            ali.delete(rec["id"])
     except Exception as e:
-        LOG.error("❌ starkeeper A 记录写回失败（CNAME 保持不动，线路仍可用）: %s", e)
+        LOG.error("❌ 删除 starkeeper CNAME 失败（记录仍在，线路可用）: %s", e)
         ctx.alerts.send("starkeeper_restore_fail",
-                        "[DR] ❌ starkeeper 恢复失败（CNAME 保持不动，线路仍可用）",
-                        "写回 A 记录失败: %s\n未删除任何 CNAME：starkeeper 仍走备站入口，"
-                        "不会出现裸域。请检查 AK 权限 / 限流 / 网络后重试。" % e)
+                        "[DR] ❌ starkeeper 恢复失败（删除 CNAME 失败，线路仍可用）",
+                        "删除 default CNAME 失败: %s\n未写任何 A 记录，starkeeper 仍走备站入口。" % e)
         return False
-    # 2) A 全部就位后才删 CNAME（删失败只告警：落到 mixed，下一轮可收敛）
-    _delete_records_best_effort(ctx, c_recs, "starkeeper CNAME")
+
+    try:
+        _converge_starkeeper_a(ctx, ips, [])
+        return True
+    except Exception as e:
+        # 回滚 CNAME，保证 starkeeper 不会变成零记录裸域
+        rolled = False
+        for value in c_values:
+            try:
+                ali.add("starkeeper", "CNAME", value, "default", RECORD_TTL)
+                rolled = True
+            except Exception as e2:
+                LOG.error("❌ starkeeper CNAME 回滚失败: %s", e2)
+        ctx.alerts.send("starkeeper_restore_fail",
+                        "[DR] ❌ starkeeper 恢复失败（已回滚 CNAME，保持备站线路可用）"
+                        if rolled else "[DR] ❌ starkeeper 恢复失败且回滚失败，可能裸域！",
+                        "写回 A 记录失败: %s\nCNAME 回滚: %s"
+                        % (e, "成功" if rolled else "失败，请立即人工介入"))
+        return False
+
+
+def _converge_starkeeper_a(ctx, ips, a_recs):
+    """把 starkeeper default 的 A 记录收敛为 ips（CNAME 已删除或无）。失败抛异常。"""
+    ali = ctx.ali
+    for i, ip in enumerate(ips):
+        if i < len(a_recs):
+            ali.update(a_recs[i]["id"], "starkeeper", "A", ip, "default", RECORD_TTL)
+        else:
+            ali.add("starkeeper", "A", ip, "default", RECORD_TTL)
+    for extra in a_recs[len(ips):]:
+        ali.delete(extra["id"])
     return True
 
 
@@ -2168,6 +2270,13 @@ def maybe_restore(ctx, res):
     if dwell is not None and dwell < cfg["min_dwell_seconds"]:
         gates.append("最小驻留时间未到（%.0fs < %ds）" % (dwell, cfg["min_dwell_seconds"]))
 
+    if peer in ("stale", "absent"):
+        # 契约 §四：失联不阻断恢复，但必须在告警里标注降级运行
+        ctx.alerts.send("restore_peer_stale",
+                        "[DR] ⚠ 恢复闸门降级：对端观察者 %s" % peer,
+                        "peer(_dr-gh)=%s，恢复条件 3（peer != unhealthy）无法交叉复核。\n"
+                        "按契约放行恢复；若云侧正在切换中，请人工确认。" % peer)
+
     if cfg["role"] != "full":
         LOG.warning("⚠ 恢复条件满足但 DR_ROLE=switch_only（阶段一只切不恢复）: 目标=%s peer=%s 驻留=%s 闸门=%s",
                     ",".join(candidates), peer,
@@ -2297,7 +2406,13 @@ def maybe_switch(ctx, res):
     """
     cfg = ctx.cfg
     state = ctx.state.data
-    if res.get("mode") != "primary":
+    # 2026-11-28 修复：按目标判定，而不是聚合 mode。
+    # 聚合会把 www=primary + starkeeper=backup/empty 汇总成 mixed，导致 www 即使
+    # 权威记录指向黑洞也永远不切换（双目标生产默认）；而部分切换后的 mixed 也永远补不完整。
+    fresh_modes = {t: ((res.get("targets") or {}).get(t) or {}).get("mode")
+                   for t in cfg["targets"]}
+    if not any(m == "primary" for m in fresh_modes.values()):
+        # 所有目标都已在备站/异常态：主站不健康是切换后的预期状态，静默返回（缺陷 5）
         return
     if int(state.get("fails", 0)) < cfg["fails_to_switch"]:
         return
@@ -2353,6 +2468,8 @@ def heartbeat_check(ctx):
     cfg = ctx.cfg
     state = ctx.state.data
     if not cfg["alert_enabled"] or cfg["dry_run"]:
+        return
+    if not cfg.get("heartbeat_enabled", True):
         return
     local = time.localtime()
     if local.tm_hour < HEARTBEAT_HOUR:
@@ -2437,7 +2554,7 @@ def reset_restart_state(state):
     """
     changed = []
     for key, default in (("mode_state", "slow"), ("tcp_fails", 0), ("fails", 0), ("streak", 0),
-                         ("last_full_probe_epoch", 0.0)):
+                         ("api_error_streak", 0), ("last_full_probe_epoch", 0.0)):
         if state.data.get(key) != default:
             changed.append(key)
         state.data[key] = default
@@ -2489,7 +2606,11 @@ def run_tick(ctx):
     )
 
     if due_full:
+        # 本轮 API 调用统计（call/retry/transient/fatal 差值）：告警判定与正文取证用
+        api_before = dict(ctx.ali.stats) if ctx.ali is not None else {}
         res = probe_full(ctx)
+        api_delta = dict((k, int(ctx.ali.stats[k]) - int(api_before.get(k, 0)))
+                         for k in api_before)
         bump_stat(ctx, "full")
         state["last_full_probe_epoch"] = now
         state["last_probe"] = utc_now_str()
@@ -2562,8 +2683,53 @@ def run_tick(ctx):
         else:
             state["hijack_streak"] = 0
         if res.get("api_error") and res["verdict"] == "unknown" and res["net"] == "ok":
-            ctx.alerts.send("api_error", "[DR] ⚠ 阿里云 API 异常，权威状态推导失败",
-                            "已降级：不切换、不恢复、只告警。\n详情: %s" % " | ".join(res["detail"]))
+            # 2026-10-06 降噪：调用侧已有 3 次重试，能穿过重试的失败要么下一轮自愈
+            # （家宽瞬断），要么是确定性故障（4xx：签名/鉴权/时钟）。
+            # 前者不该发信（用户侧看到的是"阿里云 API 异常"刷屏，而云侧完全正常），
+            # 后者重试无解、必须立刻让人看到 → 两种失败区别对待。
+            state["api_error_streak"] = int(state.get("api_error_streak", 0)) + 1
+            fatal = int(api_delta.get("fatal", 0)) > 0
+            if fatal or int(state["api_error_streak"]) >= API_ERROR_ALERT_STREAK:
+                ctx.alerts.send("api_error", "[DR] ⚠ 阿里云 API 异常，权威状态推导失败",
+                                "已降级：不切换、不恢复、只告警。\n"
+                                "本轮调用 %d 次（重试 %d 次 / 瞬时失败 %d 次 / 确定性失败 %d 次），"
+                                "连续 %d 轮完整探测失败%s。\n"
+                                "提示: 云侧正常时多为本机出网瞬断；若为 4xx（签名/鉴权/时钟）需人工介入。\n"
+                                "详情: %s"
+                                % (api_delta.get("calls", 0), api_delta.get("retries", 0),
+                                   api_delta.get("transient", 0), api_delta.get("fatal", 0),
+                                   int(state["api_error_streak"]),
+                                   "（确定性失败，重试无解）" if fatal else "",
+                                   " | ".join(res["detail"])))
+            else:
+                LOG.warning("🔕 API 异常暂不告警（连续 %d/%d 轮；本轮重试 %d 次仍失败，"
+                            "单轮瞬断常见，下一轮自愈则不发信）",
+                            int(state["api_error_streak"]), API_ERROR_ALERT_STREAK,
+                            api_delta.get("retries", 0))
+        else:
+            state["api_error_streak"] = 0
+
+        # 契约 §4：mixed/empty 保持现状、不切换，但必须告警。
+        # 只对「非预期」不健康线路告警：目标自身已是 backup/mixed 时其 lines 是主站
+        # 路径，主站未恢复属预期，避免整段容灾期每 30 分钟误报（2026-09-12 缺陷 5）。
+        if res["verdict"] == "unhealthy" and res.get("mode") in ("mixed", "empty"):
+            expected_down = set()
+            for t in cfg["targets"]:
+                m = ((res.get("targets") or {}).get(t) or {}).get("mode")
+                if m in ("backup", "mixed"):
+                    expected_down.update(("starkeeper",) if t == "starkeeper"
+                                         else ("www.default", "www.oversea"))
+            bad = [k for k, v in res["lines"].items()
+                   if k not in expected_down and not ok_code(v)]
+            if bad:
+                ctx.alerts.send(
+                    "mode_anomaly",
+                    "[DR] ⚠ 权威状态 %s 且存在不健康线路（按契约只告警、不切换）" % res["mode"],
+                    "mode=%s verdict=unhealthy\n不健康(非预期)线路: %s\n全部 lines: %s\n"
+                    "按契约 §4 保持现状：本轮未执行切换/恢复。\n详情: %s"
+                    % (res["mode"], ",".join(sorted(bad)),
+                       ", ".join("%s=%s" % kv for kv in sorted(res["lines"].items())),
+                       " | ".join(res.get("detail") or [])))
 
         if res["verdict"] == "unhealthy":
             try:

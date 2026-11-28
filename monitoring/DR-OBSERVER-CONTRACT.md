@@ -101,7 +101,8 @@ backup:  {"v":1,"ts":"...","who":"pi","seq":43,"verdict":"unhealthy","net":"ok",
 - `restore` 时：写 `dir="restore"` + 新 `ts`，IP 数组保留（主站 IP 依然有效）。
 - **写入失败绝不允许阻断 DNS 切换**（best-effort，只记日志）。
 
-**长度裁剪顺序**（超过 255 字节时）：先删 `starkeeper` → 再把三个数组各截到 2 个 IP → 再截到 1 个。
+**长度裁剪顺序**（超过 255 字节时，2026-11-28 修订）：三个数组各截到 2 个 IP → 各截到 1 个 IP → 仍超长才最后删 `starkeeper`。
+（旧顺序"先删 starkeeper"会在 5 IP/线时必然丢掉 starkeeper 恢复目标，是 2026-11-17 事故根因；实现与契约同步修正：`dr_agent.trim_snap_value`、`failover-dns._trim_dr_snap`、`ecs_dr.write_snap`。）
 
 **读取容错**：去掉首尾空白 → 若值被双引号包裹则剥掉引号 → **反转义 `\"` 与 `\\`** → JSON 解析失败视为不存在。
 
@@ -170,6 +171,9 @@ backup:  {"v":1,"ts":"...","who":"pi","seq":43,"verdict":"unhealthy","net":"ok",
 2. 云监控推导状态失败（API 挂了）→ 回退读 `monitoring/.failover_count.json`（现行为）。
 3. 推导出的状态与本地文件不一致时，**以推导为准并回写文件**（保证 `update-dns.py` 的现有守卫同步收敛）。
 4. 树莓派读不到会签板时，切换不受阻；恢复判定按"对方 absent"处理。
+5. API 抖动语义（2026-10-06）：**查询失败 ≠ 无记录**（失败返回 `None` → `verdict=unknown`，冻结计数、不切换）；
+   只读调用对瞬时故障（超时/5xx/429）重试 3 次，4xx 不重试；`AddDomainRecord` 不重试（重发可能造重复记录）。
+   `api_error` 告警需连续 2 轮完整探测仍失败（4xx 确定性失败立即告警）——单轮瞬断不得变成用户侧噪音。
 
 ## 六、本契约的实施边界（给并行 agent）
 

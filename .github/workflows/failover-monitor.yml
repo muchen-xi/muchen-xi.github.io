@@ -439,8 +439,14 @@ jobs:
               "fast": 0,
               "fails": fails,
               "lines": lines,
+              # 2026-11-28：声明真实写入周期（GitHub schedule 常被限流到每天数次），
+              # 供树莓派 peer 新鲜度判定使用，避免恢复闸门长期恒 stale 而失效。
+              "ma": 86400,
           }
           value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+          if len(value.encode("utf-8")) > 255:
+              payload.pop("ma", None)
+              value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
           if len(value.encode("utf-8")) > 255:
               payload["lines"].pop("www.oversea", None)
               value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)

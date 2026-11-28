@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<meta http-equiv="refresh" content="30">
+<meta http-equiv="refresh" content="60">
 <title>健康检查 · 晨曦的宇宙</title>
 <style>
 /* ============================================================
@@ -158,6 +158,15 @@ body{
     <div class="grid pv" id="pv-cards"></div>
     <div id="pv-status" class="src">加载中…</div>
   </section>
+
+  <section class="sec">
+    <div class="sec-head">
+      <span class="sec-no">04</span>
+      <div class="sec-bar"><span>服务器状态 · 阿里云 ECS</span><span class="sec-note" id="ecs-bar-note"></span></div>
+    </div>
+    <div id="ecs-card"></div>
+    <div id="ecs-status" class="src">读取 /_server_status …</div>
+  </section>
 </main>
 
 <footer class="foot">
@@ -194,13 +203,16 @@ async function checkTarget(target) {
 
 function render(results, pi) {
   const targetsOk = results.every(r => r.ok);
-  const piUnknown = !!pi && !pi.error && pi.rec && pi.rec.verdict === 'unknown';
-  const piOk = !!pi && !pi.error && pi.age <= PI_STALE_SECONDS && !piUnknown;
+  const piFresh = !!pi && !pi.error && !!pi.rec && pi.age <= PI_STALE_SECONDS;
+  const piUnknown = piFresh && pi.rec.verdict === 'unknown';
+  // 观察者明确判定 unhealthy（国内视角不健康/已切备）时绝不能再显示绿灯（2026-11-28 修复）
+  const piOk = piFresh && pi.rec.verdict === 'healthy';
   const banner = document.getElementById('banner');
 
   let msg;
   if (targetsOk && piOk) msg = '所有系统运行正常';
   else if (targetsOk && piUnknown) msg = '观察者自身网络异常，暂无法确认国内视角';
+  else if (targetsOk && piFresh && pi.rec.verdict === 'unhealthy') msg = '站点可达，但国内观察者判定不健康（可能已切备）';
   else if (targetsOk) msg = '站点可达，但国内观察者心跳异常';
   else msg = '部分服务异常';
   const barClass = (targetsOk && piOk) ? 'bar-ok' : 'bar-alert';
@@ -367,6 +379,108 @@ function renderObserver(state) {
   st.innerHTML = src + ' · 最后心跳 ' + new Date(Date.parse(rec.ts)).toLocaleString('zh-CN', { hour12: false });
 }
 
+// ---------------------------------------------------------------------------
+// 服务器状态（阿里云 ECS）：ECS 每 5 分钟推 KV server:latest，经 /_server_status 读取
+// ---------------------------------------------------------------------------
+const ECS_SERVICE_NAMES = { mc: 'MC Paper', '1panel': '1Panel', 'site-watch': '主站探活（30s）', 'ecs-dr': 'ecs-dr', rsshub: 'RSSHub 容器' };
+const ECS_STALE_SECONDS = 1200; // 推送周期 10min，超 20 分钟视为数据陈旧
+
+function fmtBytes(b) {
+  if (b == null || !isFinite(b)) return '—';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(0) + ' KB';
+  if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(0) + ' MB';
+  return (b / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+}
+function ecsServiceRow(label, ok) {
+  if (ok == null) return `<div class="tr"><span>${esc(label)}</span><span class="code mute">${codeMark(null)}—</span></div>`;
+  return `<div class="tr"><span>${esc(label)}</span><span class="code ${ok ? 'ok' : 'alert'}">${codeMark(ok ? '200' : '000')}${ok ? '在线' : '离线'}</span></div>`;
+}
+function renderEcs(state) {
+  const card = document.getElementById('ecs-card');
+  const st = document.getElementById('ecs-status');
+  const barNote = document.getElementById('ecs-bar-note');
+  barNote.textContent = '';
+  const src = '来源 KV <code>server:latest</code> · 1Panel 计划任务 @every 10m · ECS 出站推送';
+
+  if (!state || state.error) {
+    card.innerHTML = `
+      <div class="obs-hero">
+        <div><span class="lbl">服务器状态</span><span class="big alert">不可用</span></div>
+        <div><span class="lbl">原因</span><span class="big" style="font-size:16px;font-weight:500">${esc(state && state.error ? state.error : '端点未响应')}</span></div>
+      </div>
+      <div class="note">读不到 ECS 状态 ≠ 服务器故障，仅表示推送链路或 KV 端点暂不可达（不影响其他区块）。</div>`;
+    st.innerHTML = src;
+    return;
+  }
+
+  const ts = Date.parse(state.generated_at || '');
+  const age = isNaN(ts) ? null : Math.max(0, Math.round(Date.now() / 1000 - ts / 1000));
+  const fresh = age != null && age <= ECS_STALE_SECONDS;
+  barNote.innerHTML = age == null ? '' : (fresh ? '' : '<span class="badge">数据陈旧</span>');
+
+  const load = state.load || {};
+  const mem = state.memory || {};
+  const swap = state.swap || {};
+  const disk = state.disk || {};
+  const mc = state.mc || null;
+  const uptime = Number(state.uptime_seconds);
+  const loadClass = v => (v == null ? 'mute' : (v >= 4 ? 'alert' : 'ok'));
+  const pctClass = p => (p == null ? 'mute' : (p >= 90 ? 'alert' : (p >= 75 ? 'ok' : 'ok')));
+
+  const svc = state.services || {};
+  const svcOk = k => (k in svc ? svc[k] : null);
+  const rsshubOk = state.rsshub == null ? null : state.rsshub === 'running';
+
+  card.innerHTML = `
+    <div class="obs-hero">
+      <div>
+        <span class="lbl">运行时长</span>
+        <span class="big">${isFinite(uptime) ? fmtUptime(uptime) : '<span class="mute">—</span>'}</span>
+      </div>
+      <div>
+        <span class="lbl">MC 在线</span>
+        <span class="big">${mc && Number.isFinite(Number(mc.players)) ? esc(String(mc.players)) + '<span class="unit">/ ' + esc(String(mc.max_players)) + '</span>' : '<span class="mute">—</span>'}</span>
+      </div>
+      <div>
+        <span class="lbl">根分区占用</span>
+        <span class="big ${pctClass(disk.used_percent)}">${disk.used_percent != null ? esc(String(disk.used_percent)) + '<span class="unit">%</span>' : '<span class="mute">—</span>'}</span>
+      </div>
+    </div>
+    <div class="kv-grid">
+      ${kvRow('负载 1/5/15', load.load1 == null ? '<span class="mute">—</span>' : `<span class="${loadClass(load.load1)}">${esc(String(load.load1))}</span> / <span class="${loadClass(load.load5)}">${esc(String(load.load5))}</span> / <span class="${loadClass(load.load15)}">${esc(String(load.load15))}</span>`)}
+      ${kvRow('内存', mem.used_percent == null ? '<span class="mute">—</span>' : `<span class="${pctClass(mem.used_percent)}">${esc(String(mem.used_percent))}%</span> <span class="lbl">${fmtBytes(mem.used_bytes)} / ${fmtBytes(mem.total_bytes)}</span>`)}
+      ${kvRow('Swap', swap.total_bytes ? `<span class="${swap.used_percent >= 80 ? 'alert' : 'ok'}">${esc(String(swap.used_percent))}%</span> <span class="lbl">${fmtBytes(swap.used_bytes)} / ${fmtBytes(swap.total_bytes)}</span>` : '<span class="mute">—</span>')}
+      ${kvRow('磁盘', disk.used_percent == null ? '<span class="mute">—</span>' : `<span class="${pctClass(disk.used_percent)}">${esc(String(disk.used_percent))}%</span> <span class="lbl">${fmtBytes(disk.used_bytes)} / ${fmtBytes(disk.total_bytes)}</span>`)}
+      ${kvRow('MC 玩家', mc && Number.isFinite(Number(mc.players)) ? `${esc(String(mc.players))} / ${esc(String(mc.max_players))}` : '<span class="mute">不可用</span>')}
+      ${kvRow('数据时效', age == null ? '<span class="mute">—</span>' : ageParts(age).v + ageParts(age).u + (fresh ? '' : ' <span class="alert">陈旧</span>'))}
+    </div>
+    <div class="tbl">
+      <div class="tbl-cap">核心服务 · 存活</div>
+      ${ecsServiceRow(ECS_SERVICE_NAMES.mc, svcOk('mc'))}
+      ${ecsServiceRow(ECS_SERVICE_NAMES['1panel'], svcOk('1panel'))}
+      ${ecsServiceRow(ECS_SERVICE_NAMES['site-watch'], svcOk('site-watch'))}
+      ${ecsServiceRow(ECS_SERVICE_NAMES['ecs-dr'], svcOk('ecs-dr'))}
+      ${ecsServiceRow(ECS_SERVICE_NAMES.rsshub, rsshubOk)}
+    </div>
+    <div class="note">推送周期 10 分钟，超 ${ECS_STALE_SECONDS / 60} 分钟视为数据陈旧；单项采集失败显示「—」不代表该组件故障。</div>`;
+  st.innerHTML = src + ' · 生成时间 ' + (state.generated_at ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : '—');
+}
+
+async function loadEcsStatus() {
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 6000);
+    const res = await fetch('/_server_status', { signal: ctrl.signal, cache: 'no-cache' });
+    clearTimeout(t);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (data && data.error) throw new Error(data.error);
+    renderEcs(data);
+  } catch (e) {
+    renderEcs({ error: (e && e.name === 'AbortError') ? '请求超时' : ((e && e.message) || '端点未响应') });
+  }
+}
+
 /* ---------- 初始占位 ---------- */
 document.getElementById('banner').innerHTML = '<div class="banner bar-check"><span class="bar-lbl">Status</span><span>正在检查所有站点…</span></div>';
 document.getElementById('cards').innerHTML = TARGETS.map(t => `
@@ -378,6 +492,10 @@ document.getElementById('cards').innerHTML = TARGETS.map(t => `
 document.getElementById('observer-card').innerHTML = `
   <div class="obs-hero">
     <div><span class="lbl">会签板</span><span class="big mute">读取中…</span></div>
+  </div>`;
+document.getElementById('ecs-card').innerHTML = `
+  <div class="obs-hero">
+    <div><span class="lbl">服务器状态</span><span class="big mute">读取中…</span></div>
   </div>`;
 
 async function loadPVStats(){
@@ -414,8 +532,9 @@ async function loadPVStats(){
   render(results, pi);
   renderObserver(pi);
   loadPVStats();
+  loadEcsStatus();
 })();
 </script>
-<script>(function(){var u='https://www.chenxiuniverse.top/ping?site=health';navigator.sendBeacon?navigator.sendBeacon(u):(new Image()).src=u;})()</script>
+<script>(function(){try{if(sessionStorage.getItem('pv_health'))return;sessionStorage.setItem('pv_health','1');}catch(e){}var u='https://www.chenxiuniverse.top/ping?site=health';navigator.sendBeacon?navigator.sendBeacon(u):(new Image()).src=u;})()</script>
 </body>
 </html>

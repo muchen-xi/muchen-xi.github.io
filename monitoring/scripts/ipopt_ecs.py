@@ -36,6 +36,11 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+try:  # 仅 Linux 生产环境有 fcntl；Windows 开发机退化为无锁
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alidns_rpc as dns  # noqa: E402
 
@@ -86,6 +91,28 @@ def log(msg):
                 f.writelines(tail)
     except OSError:
         pass
+
+
+_LOCK_FH = None
+
+
+def acquire_single_instance_lock(path="/var/lock/ipopt.lock"):
+    """单实例锁：2026-11-14 事故——1Panel 把同一任务注册了两份（entryID 6/16），
+    两个实例并发写同一批 DNS 记录，出现 DomainRecordNotBelongToUser 与误告警。
+    拿不到锁返回 False（调用方跳过本轮）；锁文件不可用时 fail-open 继续执行。
+    """
+    global _LOCK_FH
+    if fcntl is None:
+        return True
+    try:
+        _LOCK_FH = open(path, "a+")
+        fcntl.flock(_LOCK_FH, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    except OSError as e:
+        log("⚠ 单实例锁不可用，继续执行: %s" % e)
+        return True
 
 
 def notify(kind, title, desp):
@@ -378,6 +405,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if not acquire_single_instance_lock():
+        log("⚠ 另一实例正在运行，本轮跳过（单实例锁 /var/lock/ipopt.lock）")
+        sys.exit(0)
     try:
         sys.exit(main())
     except SystemExit:

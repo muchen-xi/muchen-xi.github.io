@@ -255,23 +255,24 @@ def read_dr_snap() -> dict:
 
 
 def _trim_dr_snap(snap: dict) -> dict:
-    """按契约裁剪 _dr-snap 至 ≤255 字节：先删 starkeeper → 数组截到 2 → 截到 1。"""
+    """按契约裁剪 _dr-snap 至 ≤255 字节。
+
+    2026-11-28 修复顺序：三个数组一起截（各 2 → 各 1），仍超长才最后丢 starkeeper。
+    旧顺序“先删 starkeeper”会在 5 IP/线时必然丢掉 starkeeper 恢复目标
+    （2026-11-17 事故根因：切换后 starkeeper 无法自动恢复）。
+    """
     def _size(d: dict) -> int:
         return len(json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
     if _size(snap) <= DR_SNAP_MAX_BYTES:
         return snap
-    snap.pop("starkeeper", None)
-    if _size(snap) <= DR_SNAP_MAX_BYTES:
-        return snap
-    for key in ("www", "www_oversea"):
-        if isinstance(snap.get(key), list):
-            snap[key] = snap[key][:2]
-    if _size(snap) <= DR_SNAP_MAX_BYTES:
-        return snap
-    for key in ("www", "www_oversea"):
-        if isinstance(snap.get(key), list):
-            snap[key] = snap[key][:1]
+    for keep in (2, 1):
+        for key in ("www", "www_oversea", "starkeeper"):
+            if isinstance(snap.get(key), list):
+                snap[key] = snap[key][:keep]
+        if _size(snap) <= DR_SNAP_MAX_BYTES:
+            return snap
+    snap.pop("starkeeper", None)   # 仅最后兜底才牺牲 starkeeper（保持 JSON 合法）
     return snap
 
 
@@ -430,19 +431,24 @@ def update_to_ips(
             aborted = True
             break  # 停止后续写入，避免进一步半切
 
-    # 删除多余的旧记录
-    for j in range(len(new_ips), len(current_ids)):
-        try:
-            req = alidns_models.DeleteDomainRecordRequest(record_id=current_ids[j])
-            client.delete_domain_record(req)
-            old = current_ips[j] if j < len(current_ips) else "?"
-            print(f"  删除多余 #{j + 1}: {old}")
-        except Exception as e:
-            print(f"  ⚠ 删除 #{j + 1} 失败: {e}")
+    # 删除多余的旧记录（仅在所有更新/新增都成功后才删；中断时删旧记录会把
+    # 尚未更新的线路留成「一条陈旧主站 IP」，形成 default/oversea 分裂）
+    if not aborted:
+        for j in range(len(new_ips), len(current_ids)):
+            try:
+                req = alidns_models.DeleteDomainRecordRequest(record_id=current_ids[j])
+                client.delete_domain_record(req)
+                old = current_ips[j] if j < len(current_ips) else "?"
+                print(f"  删除多余 #{j + 1}: {old}")
+            except Exception as e:
+                print(f"  ⚠ 删除 #{j + 1} 失败: {e}", file=sys.stderr)
 
     if aborted:
-        print("  切换未完整完成，可重新执行 backup/restore 收敛", file=sys.stderr)
-    return not aborted
+        # 2026-11-28 修复：中断必须让调用方失败（此前返回 False 被当成「已是备站」→ 退出 0，
+        # 工作流据此写 mode=backup，分裂状态永远无法自动重试）。
+        raise RuntimeError(
+            "update_to_ips aborted: %s (%s) — DNS 可能处于 MIXED，已停止删除旧记录" % (rr, line))
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -613,7 +619,13 @@ def cmd_backup(
         target_ips = BACKUP_IPS if rr in ("www", "health") else GH_PAGES_IPS
         print(f"    目标: {target_ips}")
 
-        if update_to_ips(client, rr, line, target_ips, dry_run):
+        try:
+            changed = update_to_ips(client, rr, line, target_ips, dry_run)
+        except RuntimeError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            print("   本轮切换未完成，保持现场；请修复后重新执行 backup 收敛。", file=sys.stderr)
+            sys.exit(1)
+        if changed:
             changed_any = True
             if dry_run:
                 print(f"    [DRY RUN] 将切换 {rr} ({line}) -> {target_ips}")
@@ -708,7 +720,13 @@ def cmd_restore(
         print(f"    当前: {current_ips}")
         print(f"    目标: {target_ips}")
 
-        if update_to_ips(client, rr, line, target_ips, dry_run):
+        try:
+            changed = update_to_ips(client, rr, line, target_ips, dry_run)
+        except RuntimeError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            print("   本轮恢复未完成，保持现场；请修复后重新执行 restore 收敛。", file=sys.stderr)
+            sys.exit(1)
+        if changed:
             changed_any = True
             restored_ips[key] = list(target_ips)
             if dry_run:

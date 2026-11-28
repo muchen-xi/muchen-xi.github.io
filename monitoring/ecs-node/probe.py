@@ -5,7 +5,7 @@
   ① 服务器故障      — 关键 systemd 单元掉线 / 磁盘吃满 / 树莓派观察者心跳停摆 / 优选任务异常
   ② CVE 高危漏洞    — 每日一次的 Ubuntu 安全更新检查（-security 源）
   ③ 不在计划内的 IP 切换 — 权威 DNS 与机房主节点写入的期望值不一致，且不在优化窗口内
-  ④ 主站宕机        — www.chenxiuniverse.top 连续 2 次不可用（裸域不在监控范围）
+  ④ 主站宕机        — 由 site-watch 每 30 秒探活负责告警（本探针只记录 MAIN 轮次）
 
 其余一律只写日志不推微信：health / history / starkeeper 的可用性、会签板分歧、
 优选任务"已更新 DNS"之类的成功消息。
@@ -29,6 +29,8 @@ LOG = "/var/log/probe.log"
 STATE = "/opt/probe/state_v3.json"
 EXPECTED = "/opt/ipopt/expected.json"      # 机房主节点每轮写：{"ts":epoch,"www":[...]}
 PUSH_ENV = "/etc/morning-push.env"
+WATCH_STATE = "/opt/watchdog/state.json"   # 30 秒探活的 state（互看门狗，2026-11-28）
+WATCH_STALE = 120
 
 MAIN_URL = "https://www.chenxiuniverse.top/"
 PASSIVE_URLS = [                            # 只记录不告警
@@ -37,7 +39,18 @@ PASSIVE_URLS = [                            # 只记录不告警
     ("history", "https://history.chenxiuniverse.top/"),
 ]
 UNITS = ["mc", "1panel", "wg-quick@wg0", "microbin", "syncthing@syncthing",
-         "probe.timer", "ipopt.timer"]
+         "ecs-dr"]
+DOCKER_UNITS = {"mc": "mc", "microbin": "microbin",
+                "syncthing@syncthing": "syncthing"}
+
+
+def unit_state(u):
+    c = DOCKER_UNITS.get(u)
+    if c:
+        r = sh(["docker", "inspect", "-f", "{{.State.Running}}", c])
+        return "active" if r == "true" else "inactive"
+    return sh(["systemctl", "is-active", u])
+
 BACKUP_SET = {"76.76.21.21",
               "185.199.108.153", "185.199.109.153", "185.199.110.153", "185.199.111.153"}
 PI_RECORD = "_dr-pi.chenxiuniverse.top"
@@ -154,7 +167,7 @@ def ok(code):
 def check_units(st, body):
     down = []
     for u in UNITS:
-        state = sh(["systemctl", "is-active", u])
+        state = unit_state(u)
         if state != "active":
             down.append("%s=%s" % (u, state or "unknown"))
     prev = set(st.get("units_down", []))
@@ -231,6 +244,29 @@ def check_pi(st, body):
             st["pi_stale"] = 0
             return "服务器故障", "树莓派观察者已恢复"
         st["pi_stale"] = 0
+    return None
+
+
+def check_watchdog(st, body):
+    """30 秒探活（1Panel 计划任务）存活检查：它挂了主站宕机就再没人告警。
+
+    两个任务同由 1Panel 调度，本检查覆盖「watchdog 进程/任务停摆」这一类，
+    覆盖不了 1Panel 整体挂掉（那需要树莓派侧第三方观察，见 2026-11-28 审计）。
+    """
+    try:
+        age = int(time.time() - os.path.getmtime(WATCH_STATE))
+    except OSError:
+        age = 10 ** 9
+    if age > WATCH_STALE:
+        st["watch_stale"] = st.get("watch_stale", 0) + 1
+        if st["watch_stale"] == 2:
+            body.append("watchdog state.json %d 秒未更新" % age)
+            return "服务器故障", "30 秒探活停摆"
+    else:
+        if st.get("watch_stale", 0) >= 2:
+            st["watch_stale"] = 0
+            return "服务器故障", "30 秒探活已恢复"
+        st["watch_stale"] = 0
     return None
 
 
@@ -318,21 +354,18 @@ def main():
     st = load_state()
     results = []          # (kind, title, body)
 
-    # ④ 主站宕机
+    # ④ 主站宕机：2026-10-29 起告警改由 site-watch（30 秒探活）负责，
+    # 这里只记录轮次状态，避免同一次宕机推两条微信。
     code, ms, err = http_check(MAIN_URL)
     good = ok(code)
     st["main_fails"] = 0 if good else st.get("main_fails", 0) + 1
     log("MAIN %s %sms %s" % (code, int(ms), "OK" if good else (err or "BAD")))
     if st["main_fails"] == 2:
-        results.append(("主站宕机", "主站不可用",
-                        "%s -> %s (%dms) %s" % (MAIN_URL, code if code else "无响应",
-                                                int(ms), err or "")))
+        log("MAIN-DOWN 主站连续 2 轮异常（告警由 site-watch 负责）")
     elif st["main_fails"] > 2 and st["main_fails"] % 12 == 0:
-        results.append(("主站宕机", "主站仍未恢复",
-                        "%s 连续 %d 轮异常" % (MAIN_URL, st["main_fails"])))
+        log("MAIN-STILL-DOWN 连续 %d 轮（告警由 site-watch 负责）" % st["main_fails"])
     elif st["main_fails"] == 0 and st.get("main_prev_fails", 0) >= 2:
-        results.append(("主站宕机", "主站已恢复",
-                        "%s -> %s (%dms)" % (MAIN_URL, code, int(ms))))
+        log("MAIN-RECOVERED %s %dms" % (code, int(ms)))
     st["main_prev_fails"] = st["main_fails"]
 
     # 从属站点：只记录
@@ -342,7 +375,7 @@ def main():
 
     # ① 服务器故障
     body = []
-    for fn in (check_units, check_disk, check_pi):
+    for fn in (check_units, check_disk, check_pi, check_watchdog):
         r = fn(st, body)
         if r:
             results.append((r[0], r[1], "\n".join(body)))

@@ -155,17 +155,26 @@ def set_a_records(rr: str, line: str, ips: list, domain: str, ttl: int = 600) ->
     if sorted(current) == sorted(ips):
         return False
 
-    # 先把相同的原地保留（避免同值更新触发 DomainRecordDuplicate）
-    remaining = list(ips)
+    # 先建后删（2026-11-28 修复）：先原地更新/补建，只有全部写成功后才删多余。
+    # 旧实现先删掉所有对不上的记录再 Add，一旦 Add 被限流/网络失败，
+    # 该线路会留下 0 条 A 记录 = 整条线路解析失败（与 2026-06-27 P0 同型）。
+    keep_targets = list(ips)
+    spare_recs = []
     for rec in recs:
-        if rec.get("Value") in remaining:
-            remaining.remove(rec.get("Value"))
+        if rec.get("Value") in keep_targets:
+            keep_targets.remove(rec.get("Value"))      # 该值已在位，保留不动
         else:
-            call("DeleteDomainRecord", {"RecordId": rec["RecordId"]})
+            spare_recs.append(rec)                     # 待复用（更新）或最后删除的旧记录
 
-    for ip in remaining:
-        call("AddDomainRecord", {"DomainName": domain, "RR": rr, "Type": "A",
-                                 "Value": ip, "Line": line, "TTL": ttl})
+    for i, ip in enumerate(keep_targets):
+        if i < len(spare_recs):
+            call("UpdateDomainRecord", {"RecordId": spare_recs[i]["RecordId"], "RR": rr,
+                                        "Type": "A", "Value": ip, "Line": line, "TTL": ttl})
+        else:
+            call("AddDomainRecord", {"DomainName": domain, "RR": rr, "Type": "A",
+                                     "Value": ip, "Line": line, "TTL": ttl})
+    for rec in spare_recs[len(keep_targets):]:         # 仅在所有更新/新增成功后删多余
+        call("DeleteDomainRecord", {"RecordId": rec["RecordId"]})
     return True
 
 

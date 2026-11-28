@@ -8,7 +8,13 @@ result.csv
 china_result.csv
 valid_*.csv
 monitoring/logs/report_*.html
+monitoring/weather-report/tests/_mailbox/
+monitoring/weather-report/tests/_preview/
+monitoring/weather-report/tests/local-secrets.env
+monitoring/pi-agent/config.env
 .zcode/
 .playwright-mcp/
 .vercel/
 .vercel
+.env*
+nul

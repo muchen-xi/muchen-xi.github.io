@@ -977,7 +977,7 @@ def s12(t):
         t.check(len(srv.get_all("starkeeper", "A", "default")) > 0, "断言1：不是无记录裸域")
         t.check("starkeeper_switch_fail" in alerts.kinds(), "断言1：有告警（starkeeper_switch_fail）")
 
-        # ---- 断言 2：删 A 失败 → A+CNAME 并存（mixed）、CNAME 已生效 ----
+        # ---- 断言 2：CNAME/A 互斥（真实阿里云行为）→ 冲突路径删 A 失败时不得留半切/裸域 ----
         srv.clear_zone()
         srv.clear_faults()
         srv.add_record("starkeeper", "A", "default", CF_IP_A)
@@ -987,12 +987,13 @@ def s12(t):
         alerts = AlertRecorder()
         ctx.alerts = alerts
         ok = dr_agent.starkeeper_to_backup(ctx)
-        t.check(ok is True, "断言2：CNAME 就位后删 A 失败仍视为切换动作完成")
-        t.check_eq(zone_values(srv, "starkeeper", "CNAME", "default"),
-                   ["starkeeper-bpw.pages.dev"], "断言2：CNAME 已生效")
+        t.check(ok is False, "断言2：冲突路径删 A 失败 → 返回 False")
         t.check_eq(zone_values(srv, "starkeeper", "A", "default"), [CF_IP_A],
-                   "断言2：A 仍在（删除失败保留）")
-        t.check_eq(dr_agent.derive_starkeeper_mode(ctx.ali), "mixed", "断言2：推导状态=mixed")
+                   "断言2：A 原样保留（线路仍可用）")
+        t.check_eq(zone_values(srv, "starkeeper", "CNAME", "default"), [],
+                   "断言2：未出现 CNAME/A 并存（真实 API 不允许）")
+        t.check_eq(dr_agent.derive_starkeeper_mode(ctx.ali), "primary",
+                   "断言2：推导状态仍 primary")
 
         # ---- 断言 3：成功路径 → 只剩 CNAME、A 全清 ----
         srv.clear_zone()
@@ -1008,16 +1009,33 @@ def s12(t):
                    ["starkeeper-bpw.pages.dev"], "断言3：只剩 CNAME starkeeper-bpw.pages.dev")
         t.check_eq(dr_agent.derive_starkeeper_mode(ctx.ali), "backup", "断言3：推导状态=backup")
 
-        # ---- 断言 4：恢复方向 A 写回失败 → CNAME 仍然存在（不被删成裸域） ----
+        # ---- 断言 3b：纯 backup 态（只有 CNAME）恢复必须先删 CNAME 再写 A ----
+        # 旧顺序"先写 A 后删 CNAME"会被真实 API 以 DomainRecordConflict 拒绝，
+        # 导致 DR_ROLE=full 下 starkeeper 永远恢复不了（2026-11-28 审计修复）。
+        alerts = AlertRecorder()
+        ctx.alerts = alerts
+        ok = dr_agent.starkeeper_to_restore(ctx, [CF_IP_A, CF_IP_B])
+        t.check(ok is True, "断言3b：纯 backup 态恢复返回 True")
+        t.check_eq(zone_values(srv, "starkeeper", "CNAME", "default"), [],
+                   "断言3b：CNAME 已删除")
+        t.check_eq(sorted(zone_values(srv, "starkeeper", "A", "default")),
+                   sorted([CF_IP_A, CF_IP_B]), "断言3b：A 记录已就位")
+        t.check_eq(dr_agent.derive_starkeeper_mode(ctx.ali), "primary",
+                   "断言3b：推导状态=primary")
+
+        # ---- 断言 4：恢复方向 A 写回失败 → 回滚 CNAME，仍是完整 backup 线路（不裸域） ----
+        srv.clear_zone()
+        srv.clear_faults()
+        srv.add_record("starkeeper", "CNAME", "default", "starkeeper-bpw.pages.dev")
         srv.set_fault("AddDomainRecord", code="Throttling.User",
                       message="Request was denied due to user flow control.",
-                      http_status=400, rr="starkeeper", count=None)
+                      http_status=400, rr="starkeeper", rtype="A", count=None)
         alerts = AlertRecorder()
         ctx.alerts = alerts
         ok = dr_agent.starkeeper_to_restore(ctx, [CF_IP_A, CF_IP_B])
         t.check(ok is False, "断言4：A 写回失败 → 返回 False")
         t.check_eq(zone_values(srv, "starkeeper", "CNAME", "default"),
-                   ["starkeeper-bpw.pages.dev"], "断言4：CNAME 仍然存在（未删成裸域）")
+                   ["starkeeper-bpw.pages.dev"], "断言4：CNAME 已回滚（未删成裸域）")
         t.check("starkeeper_restore_fail" in alerts.kinds(), "断言4：有告警（starkeeper_restore_fail）")
 
         # ---- 补充：冲突类错误才允许退化（删 A 后立即 add），且二次失败要告警 ----
@@ -1298,6 +1316,125 @@ def s15(t):
                    "B：health(default) 跟随恢复 → 与 www 同组 CF IP")
         t.check_eq(zone_values(srv, "health", "A", "oversea"), [CF_IP_B], "B：health(oversea) 跟随恢复")
     finally:
+        dr_agent.LOG.setLevel(prev_level)
+        if handler is not None:
+            dr_agent.LOG.removeHandler(handler)
+        for key, value in env_backup.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        srv.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ─────────────────────────── S16 阿里云 API 抗抖动（2026-10-06） ───────────────────────────
+
+@scenario("S16", "API 抗抖动：瞬时故障重试自愈；非幂等写不重试；连续 2 轮才告警；4xx 立即告警")
+def s16(t):
+    srv = mock_alidns.start_mock()
+    tmp, cfg_path, state_dir = make_env()
+    env_backup = dict((k, os.environ.get(k)) for k in ("ALI_ENDPOINT", "ALI_KEY_ID", "ALI_KEY_SECRET"))
+    handler = None
+    log_collector = LogCollector()
+    prev_delay = dr_agent.API_RETRY_DELAY_SECONDS
+    prev_level = dr_agent.LOG.level
+    orig_probe_net = dr_agent.probe_net
+    try:
+        os.environ["ALI_ENDPOINT"] = srv.url
+        os.environ["ALI_KEY_ID"] = "mock-ak"
+        os.environ["ALI_KEY_SECRET"] = "mock-secret"
+        dr_agent.API_RETRY_DELAY_SECONDS = 0.05   # 测试内缩短重试间隔（生产 2s）
+        cfg = dr_agent.load_config(cfg_path, explicit=True, state_dir=state_dir)
+        ctx = dr_agent.build_ctx(cfg)
+        alerts = AlertRecorder()
+        ctx.alerts = alerts
+        ctx.clock.skew = 0.3
+        ctx.clock.checked_at = time.time()
+        dr_agent.LOG.setLevel(logging.INFO)
+        handler = _make_log_handler(log_collector)
+        dr_agent.LOG.addHandler(handler)
+        # 冻结自身网络对照（S13 同款）：本场景只看 API 侧行为，避免真实探测波动
+        dr_agent.probe_net = lambda c: {
+            "net": "ok", "detail": ["(S16 注入: 跳过真实自身网络对照)"],
+            "dns_ok": True, "neutral_codes": ["200"], "backup_code": "200", "backup_ok": True,
+        }
+        srv.set_record("www", "A", "default", CF_IP_A)
+        srv.set_record("www", "A", "oversea", CF_IP_B)
+
+        # ── A：客户端级重试自愈。注入一次 1s 挂起（count=1）：第 1 次尝试超时、
+        #        第 2 次成功——调用方（以及整条判定链）完全看不到这次失败 ──
+        srv.set_fault("DescribeDomainRecords", timeout=1.0, count=1)
+        ali = dr_agent.AliDNS("mock-ak", "mock-secret", timeout=0.3)
+        recs = ali.records("www", "A", "default")
+        t.check_eq(sorted(r["value"] for r in recs), [CF_IP_A],
+                   "A：瞬时超时被重试吸收（拿回真实记录，未抛 AliError）")
+        t.check_eq(int(ali.stats["retries"]), 1, "A：重试计数=1")
+        t.check_eq(int(ali.stats["fatal"]), 0, "A：未计入确定性失败")
+        srv.clear_faults()
+
+        # ── B：非幂等写不重试。AddDomainRecord 超时可能"服务端已落库"，
+        #        重发会造重复记录（对 A 记录就是多出一个 IP）→ 一次失败就抛 ──
+        srv.set_fault("AddDomainRecord", timeout=1.0, count=1)
+        ali_w = dr_agent.AliDNS("mock-ak", "mock-secret", timeout=0.3)
+        add_failed = False
+        try:
+            ali_w.add("_dr-test", "TXT", "v1", "default", 600)
+        except dr_agent.AliError:
+            add_failed = True
+        t.check(add_failed, "B：AddDomainRecord 瞬时失败不重试（直接抛 AliError）")
+        t.check_eq(int(ali_w.stats["retries"]), 0, "B：写路径重试计数=0（不造重复记录）")
+        srv.clear_faults()
+
+        # ── C：连续 2 轮才告警。持续 500（瞬时类）：第 1 轮只降级不发信，
+        #        第 2 轮仍失败才发 api_error 告警 ──
+        t.check_eq(alerts.kinds(), [], "C 前提：开局无告警")
+        srv.set_fault("DescribeDomainRecords", code="InternalError",
+                      message="mock injected 500", http_status=500, count=None)
+        ctx.state.data["last_full_probe_epoch"] = 0.0
+        dr_agent.run_tick(ctx)
+        t.check_eq(ctx.state.data.get("last_verdict"), "unknown",
+                   "C：第 1 轮 verdict=unknown（API 异常冻结判定，不切换）")
+        t.check_eq(alerts.kinds(), [], "C：第 1 轮不发信（门限=2，单轮瞬断常见）")
+        t.check(log_collector.contains("暂不告警"), "C：第 1 轮日志说明『暂不告警』")
+        before = dict(ctx.ali.stats)
+        ctx.state.data["last_full_probe_epoch"] = 0.0
+        dr_agent.run_tick(ctx)
+        t.check_eq(ctx.state.data.get("api_error_streak"), 2, "C：第 2 轮 streak=2")
+        t.check("api_error" in alerts.kinds(), "C：连续 2 轮失败 → 发出 api_error 告警")
+        t.check(int(ctx.ali.stats["retries"]) - int(before["retries"]) > 0,
+                "C：5xx 走重试路径（瞬时类，重试后再判失败）")
+        body = alerts.items[-1]["body"]
+        t.check("重试" in body and "确定性失败 0 次" in body,
+                "C：告警正文含重试次数，确定性失败=0（纯瞬时类）")
+
+        # ── D：恢复轮。故障清除 → 判定恢复、streak 归零、不再发信 ──
+        srv.clear_faults()
+        n_alerts = len(alerts.items)
+        ctx.state.data["last_full_probe_epoch"] = 0.0
+        dr_agent.run_tick(ctx)
+        t.check_eq(ctx.state.data.get("api_error_streak"), 0, "D：恢复轮 api_error_streak 归零")
+        t.check(ctx.state.data.get("last_verdict") in ("healthy", "unhealthy"),
+                "D：判定不再是 unknown（API 恢复）")
+        t.check_eq(len(alerts.items), n_alerts, "D：恢复轮不发新告警")
+
+        # ── E：4xx 是确定性失败：第 1 轮立即告警，且不做无谓重试 ──
+        srv.set_fault("DescribeDomainRecords", code="SignatureDoesNotMatch",
+                      message="mock 签名错误（AK/时钟问题）", http_status=400, count=None)
+        ctx.state.data["last_full_probe_epoch"] = 0.0
+        before = dict(ctx.ali.stats)
+        n_alerts = len(alerts.items)
+        dr_agent.run_tick(ctx)
+        t.check_eq(len(alerts.items), n_alerts + 1, "E：4xx 第 1 轮即告警（等 10 分钟没有意义）")
+        body = alerts.items[-1]["body"]
+        t.check("重试无解" in body and "确定性失败 0 次" not in body,
+                "E：告警正文标注『确定性失败…重试无解』")
+        t.check_eq(int(ctx.ali.stats["retries"]) - int(before["retries"]), 0,
+                   "E：4xx 不重试（retries 不增）")
+        t.check(int(ctx.ali.stats["fatal"]) - int(before["fatal"]) > 0, "E：4xx 计入 fatal")
+    finally:
+        dr_agent.API_RETRY_DELAY_SECONDS = prev_delay
+        dr_agent.probe_net = orig_probe_net
         dr_agent.LOG.setLevel(prev_level)
         if handler is not None:
             dr_agent.LOG.removeHandler(handler)

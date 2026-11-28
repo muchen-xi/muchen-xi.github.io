@@ -1,4 +1,9 @@
-https://chenxiuniverse.top/* https://www.chenxiuniverse.top/:splat 301
-https://pimanager.chenxiuniverse.top/* /pimanager/:splat 200
-https://history.chenxiuniverse.top/* https://www.chenxiuniverse.top/evolution 301
-https://health.chenxiuniverse.top/* https://www.chenxiuniverse.top/health 301
+# 本文件当前无生效规则（2026-11-28 清理）。
+#
+# 原 4 条 scheme+host 形式的规则全部是死配置：
+#   1. Cloudflare Pages 的 _redirects 不作用于 Functions 处理的请求，而本站根级
+#      functions/_middleware.js 会拦截所有请求（官方文档明确说明）。
+#   2. GitHub Pages（备站 apex）根本不解析 _redirects。
+# 子域路由/重写在 functions/_middleware.js 中实现：
+#   pimanager → /pimanager/，history → /evolution.html，health → /health.html。
+# apex → www 的 301 需要由 DNS/托管层实现（apex 直连 GitHub Pages，不经 Cloudflare）。

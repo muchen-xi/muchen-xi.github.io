@@ -11,10 +11,11 @@
 //   Value must match GitHub Actions secret COUNTER_SHARED_SECRET (report_mailer reads it)
 //
 // This middleware handles:
-//   1. /ping          — PV counter (direct KV write, sendBeacon + img fallback)
-//   2. /_report_stats — read PV data (Bearer auth, JSON)
-//   3. Domain routing — chenxiuniverse.top, pimanager, history, health
-//   4. CORS preflight — OPTIONS → 204
+//   1. /ping           — PV counter (direct KV write, sendBeacon + img fallback)
+//   2. /_report_stats  — read PV data (Bearer auth, JSON)
+//   3. /_server_status — read ECS server status KV (health panel only, JSON)
+//   4. Domain routing — chenxiuniverse.top, pimanager, history, health
+//   5. CORS preflight — OPTIONS → 204
 //
 // The separate functions/ping.js and functions/_report_stats.js are now dead code
 // (middleware returns a response directly without calling next()) and can be deleted.
@@ -211,11 +212,69 @@ async function handleReportStats(request, KV, secret) {
   });
 }
 
+/** GET → ECS server status JSON (KV key server:latest; health panel only). */
+async function handleServerStatus(request, KV) {
+  const url = new URL(request.url);
+
+  // ---- hostname gate: 仅健康面板场景（与 /_report_stats 同规则），外部 404 ----
+  const hostname = url.hostname;
+  const referer = request.headers.get('Referer') || '';
+  const isInternal =
+    hostname === 'health.chenxiuniverse.top' ||
+    hostname.startsWith('localhost') || hostname.startsWith('127.0.0.1') ||
+    /\/health(\/|$)/.test(referer);
+  if (!isInternal) {
+    return new Response('Not Found', { status: 404 });
+  }
+
+  const headers = corsHeaders({
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+  });
+
+  if (!KV) {
+    return new Response(JSON.stringify({ error: 'KV namespace SITE_ANALYTICS is not bound' }), {
+      status: 200,
+      headers,
+    });
+  }
+
+  let raw = null;
+  try {
+    raw = await KV.get('server:latest');
+  } catch (_) {
+    raw = null;
+  }
+  if (!raw) {
+    return new Response(JSON.stringify({ error: 'server status not available' }), {
+      status: 200,
+      headers,
+    });
+  }
+  return new Response(raw, { status: 200, headers });
+}
+
 // ---------------------------------------------------------------------------
 // Main entry
 // ---------------------------------------------------------------------------
 
 export async function onRequest(context) {
+  const resp = await route(context);
+  // 2026-11-28：_headers 对 Functions 响应不生效，安全头必须在这里注入。
+  try {
+    const h = new Headers(resp.headers);
+    if (!h.has('X-Frame-Options')) h.set('X-Frame-Options', 'DENY');
+    if (!h.has('Strict-Transport-Security')) {
+      h.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+    }
+    if (!h.has('Permissions-Policy')) h.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
+    return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
+  } catch (_) {
+    return resp;
+  }
+}
+
+async function route(context) {
   const { request, next, env } = context;
   const KV = env.SITE_ANALYTICS; // undefined when the binding is not yet configured
   const url = new URL(request.url);
@@ -250,6 +309,11 @@ export async function onRequest(context) {
   // ---- /_report_stats — internal PV report (must be before domain routing) ----
   if (url.pathname === '/_report_stats') {
     return handleReportStats(request, KV, env.COUNTER_SHARED_SECRET);
+  }
+
+  // ---- /_server_status — ECS server status KV (health panel only) ----
+  if (url.pathname === '/_server_status') {
+    return handleServerStatus(request, KV);
   }
 
   // ---- Domain-based routing (preserved from original middleware) ----
