@@ -1953,7 +1953,7 @@ def starkeeper_to_backup(ctx):
                             "[DR] ❌ starkeeper 切换失败（保持原记录，未留裸域）",
                             "add CNAME 失败: %s\n当前 A 记录保持原样（线路仍可用）；"
                             "请检查 AK 权限 / 限流 / 网络后重试。" % e)
-            return False
+            raise RuntimeError("starkeeper 切换失败（原记录未动）")
         # 冲突类（常见：同名 A 记录占用）→ 退化为先删 A 再立即补 add
         LOG.warning("⚠ starkeeper CNAME 与现有记录冲突（%s）→ 先删 A 再立即补 add", e)
         _delete_records_best_effort(ctx, a_recs, "starkeeper A")
@@ -1966,7 +1966,7 @@ def starkeeper_to_backup(ctx):
                             "冲突退化后二次 add 仍失败: %s\n"
                             "当前 starkeeper default 可能没有任何记录 → 国内解析会直接失败。\n"
                             "请人工在控制台补 CNAME %s（或执行 failover-dns.py backup）。" % (e2, PAGES_HOST))
-            return False
+            raise RuntimeError("starkeeper 切换失败（可能裸域，详见告警）")
         return True
     _delete_records_best_effort(ctx, a_recs, "starkeeper A")
     return True
@@ -1999,7 +1999,7 @@ def starkeeper_to_restore(ctx, ips):
         ctx.alerts.send("starkeeper_restore_fail",
                         "[DR] ❌ starkeeper 恢复失败（删除 CNAME 失败，线路仍可用）",
                         "删除 default CNAME 失败: %s\n未写任何 A 记录，starkeeper 仍走备站入口。" % e)
-        return False
+        raise RuntimeError("starkeeper 恢复失败（CNAME 未删，线路仍可用）")
 
     try:
         _converge_starkeeper_a(ctx, ips, [])
@@ -2018,7 +2018,7 @@ def starkeeper_to_restore(ctx, ips):
                         if rolled else "[DR] ❌ starkeeper 恢复失败且回滚失败，可能裸域！",
                         "写回 A 记录失败: %s\nCNAME 回滚: %s"
                         % (e, "成功" if rolled else "失败，请立即人工介入"))
-        return False
+        raise RuntimeError("starkeeper 恢复失败（%s）" % ("已回滚 CNAME" if rolled else "可能裸域"))
 
 
 def _converge_starkeeper_a(ctx, ips, a_recs):

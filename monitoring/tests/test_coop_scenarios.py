@@ -968,8 +968,11 @@ def s12(t):
                       http_status=400, rr="starkeeper", count=None)
         alerts = AlertRecorder()
         ctx.alerts = alerts
-        ok = dr_agent.starkeeper_to_backup(ctx)
-        t.check(ok is False, "断言1：非冲突 add 失败 → 返回 False")
+        try:
+            dr_agent.starkeeper_to_backup(ctx)
+            t.check(False, "断言1：非冲突 add 失败应抛异常")
+        except RuntimeError:
+            t.check(True, "断言1：非冲突 add 失败 → 抛 RuntimeError（调用方记 error）")
         t.check_eq(zone_id_value_map(srv, "starkeeper", "A", "default"), before,
                    "断言1：starkeeper A 记录原样还在（RecordId/Value 未动）")
         t.check_eq(zone_values(srv, "starkeeper", "CNAME", "default"), [],
@@ -986,8 +989,11 @@ def s12(t):
                       http_status=400, count=None)
         alerts = AlertRecorder()
         ctx.alerts = alerts
-        ok = dr_agent.starkeeper_to_backup(ctx)
-        t.check(ok is False, "断言2：冲突路径删 A 失败 → 返回 False")
+        try:
+            dr_agent.starkeeper_to_backup(ctx)
+            t.check(False, "断言2：冲突路径删 A 失败应抛异常")
+        except RuntimeError:
+            t.check(True, "断言2：冲突路径删 A 失败 → 抛 RuntimeError")
         t.check_eq(zone_values(srv, "starkeeper", "A", "default"), [CF_IP_A],
                    "断言2：A 原样保留（线路仍可用）")
         t.check_eq(zone_values(srv, "starkeeper", "CNAME", "default"), [],
@@ -1032,8 +1038,11 @@ def s12(t):
                       http_status=400, rr="starkeeper", rtype="A", count=None)
         alerts = AlertRecorder()
         ctx.alerts = alerts
-        ok = dr_agent.starkeeper_to_restore(ctx, [CF_IP_A, CF_IP_B])
-        t.check(ok is False, "断言4：A 写回失败 → 返回 False")
+        try:
+            dr_agent.starkeeper_to_restore(ctx, [CF_IP_A, CF_IP_B])
+            t.check(False, "断言4：A 写回失败应抛异常")
+        except RuntimeError:
+            t.check(True, "断言4：A 写回失败 → 抛 RuntimeError（调用方记 error）")
         t.check_eq(zone_values(srv, "starkeeper", "CNAME", "default"),
                    ["starkeeper-bpw.pages.dev"], "断言4：CNAME 已回滚（未删成裸域）")
         t.check("starkeeper_restore_fail" in alerts.kinds(), "断言4：有告警（starkeeper_restore_fail）")
@@ -1061,8 +1070,11 @@ def s12(t):
                       rr="starkeeper", count=None)
         alerts = AlertRecorder()
         ctx.alerts = alerts
-        ok = dr_agent.starkeeper_to_backup(ctx)
-        t.check(ok is False, "补充：冲突退化后二次 add 仍失败 → 返回 False")
+        try:
+            dr_agent.starkeeper_to_backup(ctx)
+            t.check(False, "补充：冲突退化后二次 add 仍失败应抛异常")
+        except RuntimeError:
+            t.check(True, "补充：冲突退化后二次 add 仍失败 → 抛 RuntimeError")
         t.check("starkeeper_bare" in alerts.kinds(), "补充：告警『无记录状态，需人工介入』")
         bare = [a for a in alerts.items if a["kind"] == "starkeeper_bare"]
         t.check(bool(bare) and "无记录" in bare[0]["subject"] and "没有" in bare[0]["body"],
