@@ -1002,10 +1002,10 @@
     "checks_missed": 2
   },
   "2026-12-08": {
-    "checks_total": 6,
+    "checks_total": 8,
     "checks_failed": 0,
     "backup_count": 0,
     "restore_count": 0,
-    "checks_missed": 2
+    "checks_missed": 3
   }
 }
