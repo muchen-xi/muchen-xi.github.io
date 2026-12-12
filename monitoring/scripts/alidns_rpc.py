@@ -85,10 +85,15 @@ def call(action: str, params: dict, timeout: int = 20) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "chenxi-ipopt/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode())
+            data = json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
         raise RuntimeError("%s HTTP %d %s" % (action, e.code, body[:300]))
+    # 2026-12-12：HTTP 200 也可能携带错误体（Code/Message）。调用方（ECS 切换/恢复、
+    # ipopt 优选）把"返回即成功"当真会删光记录或留下零记录线路。必须显式校验。
+    if isinstance(data, dict) and data.get("Code"):
+        raise RuntimeError("%s API 错误: %s: %s" % (action, data.get("Code"), data.get("Message")))
+    return data
 
 
 def describe_records(domain: str, rr: str = "", rtype: str = "", line: str = "") -> list:

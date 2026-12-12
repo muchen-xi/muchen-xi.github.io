@@ -19,6 +19,7 @@ CNAME 是固定配置，任何路径都不得触碰**。
 跑法： python monitoring/tests/test_starkeeper_safety.py
 """
 import io
+import os
 import sys
 from pathlib import Path
 
@@ -33,7 +34,9 @@ history = []              # 操作序列
 min_default = [999]       # 全程 default 线路最少记录数
 reject_cname_adds = [0]   # 前 N 次 CNAME 补建被拒（模拟同名冲突）
 fail_a_after = [None]     # 允许成功 N 次写 A 之后全部失败（模拟 converge 中途写失败）
+fail_nonconflict = [0]    # 前 N 次 Add CNAME 返回非冲突错误（模拟限流/网络，不得删任何记录）
 a_add_ok = [0]            # 已成功的写 A 次数
+describe_params = []      # DescribeDomainRecords 收到的参数（验证分页/RRKeyWord）
 
 
 def default_a():
@@ -55,10 +58,18 @@ def check_invariant():
 def fake_call(action, **kw):
     check_invariant()
     if action == "DescribeDomainRecords":
+        describe_params.append(dict(kw))
+        rr_key = kw.get("RRKeyWord") or "starkeeper"
+        if rr_key != "starkeeper":
+            # 本测试替身只维护 starkeeper 的 zone；其它 RR（如 _dr-snap）视为不存在
+            return {"DomainRecords": {"Record": []}, "TotalCount": 0}
         return {"DomainRecords": {"Record": [
-            {"RecordId": i, "RR": "starkeeper", "Type": r["type"],
-             "Value": r["value"], "Line": r["line"]} for i, r in zone.items()]}}
+            {"RecordId": i, "RR": rr_key, "Type": r["type"],
+             "Value": r["value"], "Line": r["line"]} for i, r in zone.items()]},
+            "TotalCount": len(zone)}
     if action == "AddDomainRecord":
+        if kw["Type"] == "TXT":
+            return {}   # 会签板/快照 TXT 不参与 starkeeper 服务记录的不变量
         if kw["Type"] == "A" and kw["Line"] == "default" and any(
                 r["type"] == "CNAME" and r["line"] == "default" for r in zone.values()):
             # 真实阿里云行为：default 线路存在 CNAME 时写 A 必被拒（演练缺陷 #3 的根因）
@@ -67,6 +78,9 @@ def fake_call(action, **kw):
             if a_add_ok[0] >= fail_a_after[0]:
                 raise Exception("injected: 写 A 记录失败")
             a_add_ok[0] += 1
+        if kw["Type"] == "CNAME" and fail_nonconflict[0] > 0:
+            fail_nonconflict[0] -= 1
+            raise Exception("Throttling.User: injected non-conflict failure")
         if kw["Type"] == "CNAME" and reject_cname_adds[0] > 0:
             reject_cname_adds[0] -= 1
             raise Exception("DomainRecordConflict: CNAME 与现有 A 记录冲突")
@@ -80,8 +94,16 @@ def fake_call(action, **kw):
         history.append(("delete", zone[kw["RecordId"]]["type"], zone[kw["RecordId"]]["value"]))
         del zone[kw["RecordId"]]
     elif action == "UpdateDomainRecord":
-        history.append(("update", zone[kw["RecordId"]]["value"], "->", kw["Value"]))
-        zone[kw["RecordId"]]["value"] = kw["Value"]
+        target = zone[kw["RecordId"]]
+        new_value = kw["Value"]
+        if new_value != target["value"]:
+            # 真实阿里云行为：把记录更新成与另一条同 RR+线路记录相同的值会被拒
+            for rid, r in zone.items():
+                if rid != kw["RecordId"] and r["type"] == "A" and r["line"] == "default" \
+                        and r["value"] == new_value:
+                    raise Exception("DomainRecordDuplicate: 更新值与现有记录重复")
+        history.append(("update", target["value"], "->", new_value))
+        target["value"] = new_value
     else:
         raise Exception("unexpected action " + action)
     check_invariant()
@@ -89,6 +111,8 @@ def fake_call(action, **kw):
 
 
 sk.call = fake_call
+# 快照采集会用 probe_host 过滤"切换时不可达"的 IP；离线测试统一视为可达。
+sk.probe_host = lambda host, ip: True
 results = []
 
 
@@ -97,11 +121,13 @@ def case(name, ok, detail=""):
     print(("✅ " if ok else "❌ ") + name + ("  " + detail if detail else ""))
 
 
-def reset(records=(), reject_cname=0, fail_a_after_n=None):
+def reset(records=(), reject_cname=0, fail_a_after_n=None, nonconflict_cname=0):
     zone.clear()
     next_id[0] = 1
     history.clear()
+    describe_params.clear()
     reject_cname_adds[0] = reject_cname
+    fail_nonconflict[0] = nonconflict_cname
     fail_a_after[0] = fail_a_after_n
     a_add_ok[0] = 0
     for t, v, line in records:
@@ -158,7 +184,7 @@ def main():
     case("backup 全失败：回滚后 A 记录仍在", default_a() == ["1.1.1.1", "2.2.2.2"], str(default_a()))
     case("backup 全失败：结束时线路非空", default_count() >= 1)
 
-    # ── 6. API 全面故障 → 干净返回 1 并提示人工介入 ────────────────
+    # ── 6. API 全面故障 → 非冲突错误：一条记录都不动，干净返回 1 ──────
     def dead_call(action, **kw):
         if action == "DescribeDomainRecords":
             return fake_call(action, **kw)
@@ -170,8 +196,20 @@ def main():
     sys.stderr = buf
     rc = sk.cmd_backup()
     sys.stderr = old_err
-    case("回滚失败：返回 1 且提示人工介入", rc == 1 and "人工介入" in buf.getvalue())
+    case("API 全面故障：返回 1 且未改动任何记录",
+         rc == 1 and default_a() == ["1.1.1.1"] and "未改动任何记录" in buf.getvalue(),
+         f"rc={rc} A={default_a()}")
     sk.call = fake_call  # 恢复假 API（dead_call 只服务上一场景）
+
+    # ── 6b. 冲突回退后二次补建+回滚都失败 → 明确告警人工介入 ────────
+    reset([("A", "1.1.1.1", "default")], reject_cname=99, fail_a_after_n=0)
+    buf, old_err = io.StringIO(), sys.stderr
+    sys.stderr = buf
+    rc = sk.cmd_backup()
+    sys.stderr = old_err
+    case("回滚失败：返回 1 且提示人工介入（裸域告警）",
+         rc == 1 and "人工介入" in buf.getvalue() and default_count() == 0,
+         f"rc={rc} default={default_count()}")
 
     # ── 7. restore 正常：只读探测 → 删 default CNAME → 立即写 A ────
     # 假 API 已强制"CNAME 存在时写 A 被拒"，旧实现（先写 A 后删 CNAME）在此必然失败
@@ -223,6 +261,76 @@ def main():
     case("restore 部分写A失败：线路非空（部分 A 在位）+ 明确告警",
          default_count() >= 1 and not has_cname() and "非裸域" in buf.getvalue(),
          f"default={default_count()} stderr={buf.getvalue().strip()[:80]}")
+
+    # ── 11. 值保留收敛：目标 IP 已在另一位置时不得位置式 Update 撞重复 ──
+    reset([("A", "1.1.1.1", "default"), ("A", "2.2.2.2", "default")])
+    err = None
+    try:
+        sk.converge_a_records(["2.2.2.2", "9.9.9.9"])
+    except Exception as e:
+        err = e
+    case("收敛：目标已在位时不触发 DomainRecordDuplicate", err is None, str(err))
+    case("收敛：最终 IP 集合正确", default_a() == ["2.2.2.2", "9.9.9.9"], str(default_a()))
+    case("收敛：全程无零记录", min_default[0] >= 1, f"最少={min_default[0]}")
+
+    # ── 12. 非冲突 Add 错误：绝不删除任何记录 ──────────────────────
+    reset([("A", "1.1.1.1", "default"), ("A", "2.2.2.2", "default")], nonconflict_cname=1)
+    buf, old_err = io.StringIO(), sys.stderr
+    sys.stderr = buf
+    rc = sk.cmd_backup()
+    sys.stderr = old_err
+    case("非冲突 CNAME 失败：返回 1 且 A 记录原样",
+         rc == 1 and default_a() == ["1.1.1.1", "2.2.2.2"], f"rc={rc} A={default_a()}")
+    case("非冲突 CNAME 失败：没有任何 Delete",
+         not [h for h in history if h[0] == "delete"], str(history))
+
+    # ── 13. list_records 必须显式分页/RRKeyWord（真实 API 默认 20 条截断）──
+    reset([("A", "1.1.1.1", "default")])
+    sk.list_records()
+    p = describe_params[-1]
+    case("分页参数：RRKeyWord 与 PageSize 已显式传入",
+         p.get("RRKeyWord") == sk.RR and int(p.get("PageSize") or 0) >= 100, str(p))
+
+    # ── 14. 响应体 Code 校验：HTTP 200 + 错误体必须抛错 ─────────────
+    try:
+        import mock_alidns
+        _srv = mock_alidns.start_mock()
+        _old_endpoint = sk.ENDPOINT
+        _old_env = (os.environ.get("ALI_KEY_ID"), os.environ.get("ALI_KEY_SECRET"))
+        sk.ENDPOINT = "http://127.0.0.1:%d/" % _srv.port
+        os.environ["ALI_KEY_ID"] = os.environ["ALI_KEY_SECRET"] = "mock"
+        _srv.set_fault("AddDomainRecord", code="Throttling.User",
+                       message="flow control", http_status=200, count=1)
+        _caught = None
+        try:
+            # 注意：sk.call 已被本测试替身替换，这里直接测真实底层 _call_once
+            sk._call_once("AddDomainRecord", {"DomainName": sk.DOMAIN, "RR": sk.RR,
+                                              "Type": "A", "Value": "1.1.1.1",
+                                              "Line": "default"})
+        except Exception as e:
+            _caught = e
+        case("call()：HTTP 200 + Code 必须抛错",
+             isinstance(_caught, sk.ApiError) and _caught.code == "Throttling.User",
+             repr(_caught))
+        _srv.set_fault("AddDomainRecord", code="DomainRecordConflict",
+                       message="conflict", http_status=400, count=1)
+        _caught = None
+        try:
+            sk._call_once("AddDomainRecord", {"DomainName": sk.DOMAIN, "RR": sk.RR,
+                                              "Type": "A", "Value": "1.1.1.1",
+                                              "Line": "default"})
+        except Exception as e:
+            _caught = e
+        case("call()：冲突类错误可被 is_conflict 识别", sk.is_conflict(_caught), repr(_caught))
+        _srv.stop()
+        sk.ENDPOINT = _old_endpoint
+        for _k, _v in zip(("ALI_KEY_ID", "ALI_KEY_SECRET"), _old_env):
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+    except ImportError:
+        case("call()：mock_alidns 不可用（跳过集成用例）", True)
 
     print()
     print(f"结果：{sum(results)}/{len(results)} 通过")

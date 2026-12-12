@@ -267,11 +267,26 @@ def probe_ip(ip, samples=3):
 # ─────────────────────────── 容灾守卫 ───────────────────────────
 
 def www_is_backup():
+    """非完整 primary（任一线路缺失 / 任一 IP 属于备站集）→ True（本轮跳过写 www）。
+
+    2026-12-12：旧实现只看 default 且仅当全部是备站 IP 才算 backup；mixed（一条线路
+    已切、一条未切）与缺线路都会继续写 A，抹掉未完成的容灾切换。契约 §四要求
+    mixed/empty 保持现状。
+    """
     recs = [r for r in dns.describe_records(DOMAIN, "www", "A")
-            if r.get("RR") == "www" and str(r.get("Type", "")).upper() == "A"
-            and (r.get("Line") or "default") == "default"]
-    vals = {r.get("Value") for r in recs}
-    return bool(vals) and vals.issubset(BACKUP_SET)
+            if r.get("RR") == "www" and str(r.get("Type", "")).upper() == "A"]
+    by_line = {}
+    for r in recs:
+        line = (r.get("Line") or "default")
+        if line not in ("default", "oversea"):
+            continue
+        value = r.get("Value")
+        if value:
+            by_line.setdefault(line, set()).add(value)
+    if not by_line.get("default") or not by_line.get("oversea"):
+        return True  # 缺线路 ≠ primary：冻结而不是猜
+    vals = set().union(*by_line.values())
+    return any(v in BACKUP_SET for v in vals)
 
 
 def starkeeper_is_backup():
@@ -351,10 +366,21 @@ def main():
 
     chosen = [ip for ip, _ in ranked[:n_a]]
     www_backup = False
+    derivation_failed = False
     try:
         www_backup = www_is_backup()
     except (Exception, SystemExit) as e:
-        log("⚠ 容灾状态推导失败（按非备份处理）: %s" % e)
+        # fail-closed：推导失败时绝不写 www default —— 单次 API 抖动就可能覆盖
+        # 正在进行的容灾切换（2026-12-12 审计）。
+        www_backup = True
+        derivation_failed = True
+        log("⚠ 容灾状态推导失败 — 本轮冻结 DNS 写入（fail-closed）: %s" % e)
+
+    if derivation_failed:
+        # 不刷新 _ip-opt-ecs.ts：否则 GitHub 继续认为机房在线而把 default 线路交给
+        # 一个正在冻结的节点，两边都不写。让会签自然过期（4h）后由 GitHub 兜底接管。
+        log("⚠ 推导失败：本轮不发布会签，交由 GitHub 侧兜底")
+        return 0
 
     publish_board({
         "v": 1, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "who": "ecs",
@@ -377,15 +403,21 @@ def main():
                 if starkeeper_is_backup():
                     log("⚠ starkeeper 处于 CNAME 备站态，跳过")
                     continue
-            except (Exception, SystemExit):
-                pass
-        try:
-            if dry_run:
-                log("[DRY] %s default → %s" % (rr, chosen))
+            except (Exception, SystemExit) as e:
+                # fail-closed：状态未知时不写 A（default 只有 CNAME 时写 A 会冲突，
+                # 且可能覆盖正在进行的切换）。
+                log("⚠ starkeeper 状态推导失败 — 跳过 starkeeper（fail-closed）: %s" % e)
                 continue
-            if dns.set_a_records(rr, "default", chosen, DOMAIN):
+        try:
+            # starkeeper 与 starkeeper_dns.KEEP_N=2 / update-dns 的 2 条约定一致，
+            # 否则两套子系统每轮互相裁剪/补建。
+            target_ips = chosen[:2] if rr == "starkeeper" else chosen
+            if dry_run:
+                log("[DRY] %s default → %s" % (rr, target_ips))
+                continue
+            if dns.set_a_records(rr, "default", target_ips, DOMAIN):
                 changed.append(rr)
-                log("✅ %s default 已更新 → %s" % (rr, chosen))
+                log("✅ %s default 已更新 → %s" % (rr, target_ips))
         except (Exception, SystemExit) as e:
             log("❌ %s 更新失败: %s" % (rr, e))
             notify("服务器故障", "优选IP 更新 %s 失败" % rr, "%s\n\n%s" % (rr, e))

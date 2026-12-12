@@ -52,7 +52,7 @@ BACKUP_SET   = VERCEL_IPS ∪ GH_PAGES_IPS
 |---|---|---|
 | `v` | `1` | 契约版本 |
 | `ts` | UTC ISO8601 秒精度 | 新鲜度依据；格式 `%Y-%m-%dT%H:%M:%SZ` |
-| `who` | `pi` / `gh` | 写入方身份 |
+| `who` | `pi` / `gh` / `ecs` | 写入方身份（`ecs` 写 `_dr-ecs` 观测记录，结构不参与闸门） |
 | `seq` | 整数，每轮 +1 | 判断卡死（同一 seq 长时间不变） |
 | `verdict` | `healthy` / `unhealthy` / `unknown` | 站点判定；`unknown` = 自身网络异常无法判定 |
 | `net` | `ok` / `broken` | 观察者自身出口网络状态 |
@@ -63,6 +63,7 @@ BACKUP_SET   = VERCEL_IPS ∪ GH_PAGES_IPS
 | `live` | 对象，可选 | backup/mixed 语义下的**当前入口**（备站 Vercel / CNAME）探测码，key 同 `lines`；仅展示，**不参与 `peer --target` 闸门判定**。primary 语义不写。超长裁剪时优先删除（先删 `starkeeper` 键） |
 | `temp` | 数字，可选 | 树莓派温度（℃） |
 | `up` | 整数，可选 | 进程连续运行秒数 |
+| `ma` | 整数秒，可选 | 写入方**真实写入周期**（如 GitHub schedule 被限流到每天数次时声明 `86400`）。读取端新鲜度阈值 = `min(max(默认 max-age, ma), 43200)`；三处读取端（dr_board / ecs_dr / dr_agent）必须同语义 |
 
 **两种语义下的 `lines`**（2026-09-12 修复，演练缺陷 2）：
 
@@ -89,7 +90,7 @@ backup:  {"v":1,"ts":"...","who":"pi","seq":43,"verdict":"unhealthy","net":"ok",
 | 字段 | 取值 | 说明 |
 |---|---|---|
 | `ts` | UTC ISO8601 | **最近一次切换动作**的时间 → 最小驻留时间的计算基准 |
-| `who` | `pi` / `gh` | 执行方 |
+| `who` | `pi` / `gh` / `ecs` | 执行方 |
 | `dir` | `backup` / `restore` | 最近一次动作方向 |
 | `www` / `www_oversea` / `starkeeper` | IP 字符串数组 | **主站原始 IP**（恢复目标），不是备站 IP |
 

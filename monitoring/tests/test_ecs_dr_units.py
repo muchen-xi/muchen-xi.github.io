@@ -69,15 +69,23 @@ class FakeAli(object):
         return {}
 
     def set_a_records(self, rr, line, ips, domain, ttl=600):
+        """与生产 alidns_rpc.set_a_records 同语义：值保留收敛（无位置式重复 Update）。"""
         ours = [r for r in self.recs if r["RR"] == rr and r["Type"] == "A" and r["Line"] == line]
         if sorted(r["Value"] for r in ours) == sorted(ips):
             return False
-        for i, ip in enumerate(ips):
-            if i < len(ours):
-                self.call("UpdateDomainRecord", {"RecordId": ours[i]["RecordId"], "Value": ip})
+        missing = list(ips)
+        spare = []
+        for r in ours:
+            if r["Value"] in missing:
+                missing.remove(r["Value"])
+            else:
+                spare.append(r)
+        for i, ip in enumerate(missing):
+            if i < len(spare):
+                self.call("UpdateDomainRecord", {"RecordId": spare[i]["RecordId"], "Value": ip})
             else:
                 self.call("AddDomainRecord", {"RR": rr, "Type": "A", "Line": line, "Value": ip})
-        for r in ours[len(ips):]:
+        for r in spare[len(missing):]:
             self.call("DeleteDomainRecord", {"RecordId": r["RecordId"]})
         return True
 
@@ -109,10 +117,11 @@ def load_ecs(ali):
 def test_snap_keeps_starkeeper():
     ali = FakeAli()
     dr = load_ecs(ali)
+    # 真实 CF 优选 IP 长度（3 段 1-3 位）：5/线 自然超过 255 字节，必须真正进入裁剪分支
     st = {"last_good_ips": {
-        "www": ["1.1.1.%d" % i for i in range(1, 6)],
-        "www_oversea": ["2.2.2.%d" % i for i in range(1, 6)],
-        "starkeeper": ["3.3.3.%d" % i for i in range(1, 6)],
+        "www": ["104.21.83.212", "172.67.70.227", "162.159.4.85", "104.26.9.252", "104.17.135.151"],
+        "www_oversea": ["104.21.83.213", "172.67.70.228", "162.159.4.86", "104.26.9.253", "104.17.135.152"],
+        "starkeeper": ["104.21.83.214", "172.67.70.229", "162.159.4.87", "104.26.9.254", "104.17.135.153"],
     }}
     dr.write_snap("backup", dr.snapshot_arrays(st))
     value = ali.txt.get("_dr-snap.chenxiuniverse.top")
@@ -120,6 +129,9 @@ def test_snap_keeps_starkeeper():
     data = json.loads(value)
     check(len(value.encode("utf-8")) <= 255, "快照 ≤255 字节（%d）" % len(value.encode("utf-8")))
     check("starkeeper" in data and data["starkeeper"], "快照保留 starkeeper 恢复目标")
+    check(all(len(data.get(k) or []) <= 2 for k in ("www", "www_oversea", "starkeeper")),
+          "裁剪：三数组各不超过 2 条（%s）" % {k: len(data.get(k) or []) for k in
+                                              ("www", "www_oversea", "starkeeper")})
 
 
 def test_set_cname_add_first():
@@ -194,11 +206,91 @@ def test_api_error_streak():
     check(st.get("api_error_streak") == 2 and alerts, "第 2 轮告警")
 
 
+def test_per_target_gate():
+    """2026-12-12：www=primary + starkeeper=backup 时，www 连续不健康必须仍能切换。"""
+    ali = FakeAli()
+    dr = load_ecs(ali)
+    dr.notify = lambda t, b: True
+    ali.recs = [
+        {"RecordId": "w1", "RR": "www", "Type": "A", "Line": "default", "Value": "104.26.8.55"},
+        {"RecordId": "w2", "RR": "www", "Type": "A", "Line": "oversea", "Value": "104.19.184.186"},
+        {"RecordId": "h1", "RR": "health", "Type": "A", "Line": "default", "Value": "104.17.135.151"},
+        {"RecordId": "s1", "RR": "starkeeper", "Type": "A", "Line": "default", "Value": "172.64.52.95"},
+    ]
+    st = {"target_stats": {"www": {"mode": "primary", "fails": 3, "streak": 0},
+                           "starkeeper": {"mode": "backup", "fails": 0, "streak": 0}},
+          "last_good_ips": {"www": ["104.26.8.55"], "www_oversea": ["104.19.184.186"],
+                            "starkeeper": ["172.64.52.95"]}}
+    res = {"mode": "mixed", "net": "ok",
+           "target_modes": {"www": "primary", "starkeeper": "backup"}}
+    # stub 探测：只要求切换执行路径
+    dr.verify_ips = lambda ips, host: list(ips)
+    dr.set_cname = lambda rr, line, target: (_ for _ in ()).throw(AssertionError("不应切 starkeeper"))
+    ok = dr.maybe_switch(st, res, live=True)
+    check(ok is True, "按目标判定：starkeeper=backup 不阻止 www 切换")
+    www_default = [r["Value"] for r in ali.recs if r["RR"] == "www" and r["Line"] == "default"]
+    check(www_default == ["76.76.21.21"], "www 已切到备站 IP（%s）" % www_default)
+    stark = [r["Value"] for r in ali.recs if r["RR"] == "starkeeper"]
+    check(stark == ["172.64.52.95"], "starkeeper 记录未被触碰（%s）" % stark)
+    check(st["target_stats"]["www"]["fails"] == 0, "切换成功后仅重置该目标 fails")
+
+
+def test_bare_line_guard():
+    """CNAME 回滚链自身失败 → 线路零记录时必须发「裸域」告警。"""
+    ali = FakeAli()
+    dr = load_ecs(ali)
+    alerts = []
+    dr.notify_dedup = lambda st, sig, title, body, cooldown=1800: alerts.append(title) or True
+    dr.notify = lambda t, b: True
+    ali.recs = [{"RecordId": "r1", "RR": "starkeeper", "Type": "A",
+                 "Line": "default", "Value": "1.1.1.1"}]
+    # 所有 Add（CNAME 补建 + A 回滚）都失败 —— 冲突类触发退化路径
+    ali.fault = {"action": "AddDomainRecord", "rtype": None, "count": None,
+                 "msg": "HTTP 400 DomainRecordConflict"}
+    st = {"target_stats": {"starkeeper": {"mode": "primary", "fails": 3, "streak": 0}},
+          "last_good_ips": {"starkeeper": ["1.1.1.1"]}}
+    res = {"mode": "primary", "net": "ok",
+           "target_modes": {"www": "primary", "starkeeper": "primary"}}
+    dr.maybe_switch(st, res, live=True)
+    check(not ali.recs, "故障注入后线路零记录（测试前提）")
+    check(any("无记录" in t or "裸域" in t for t in alerts),
+          "零记录必须发裸域告警（%s）" % alerts)
+
+
+def test_target_verdict_and_stats():
+    ali = FakeAli()
+    dr = load_ecs(ali)
+    check(dr._target_verdict("backup", {}, "ok") == "unknown", "目标判定：backup 无快照 IP → unknown")
+    check(dr._target_verdict("empty", {}, "ok") == "unhealthy", "目标判定：empty → unhealthy")
+    check(dr._target_verdict("primary", {"a": "000"}, "ok") == "unhealthy", "目标判定：000 → unhealthy")
+    check(dr._target_verdict("primary", {"a": "404"}, "ok") == "healthy", "目标判定：4xx → healthy")
+    check(dr._target_verdict("primary", {"a": "200"}, "broken") == "unknown",
+          "目标判定：自身网络异常 → unknown")
+    st = {}
+    dr.update_target_stats(st, {"www": "primary"}, {"www": "unhealthy"})
+    check(st["target_stats"]["www"]["fails"] == 1, "目标计数：不健康 +1")
+    dr.update_target_stats(st, {"www": "primary"}, {"www": "unknown"})
+    check(st["target_stats"]["www"]["fails"] == 1, "目标计数：unknown 冻结")
+    dr.update_target_stats(st, {"www": "backup"}, {"www": "healthy"})
+    check(st["target_stats"]["www"]["fails"] == 0 and st["target_stats"]["www"]["mode"] == "backup",
+          "目标计数：mode 迁移归零")
+
+
+def test_mode_starkeeper_type_based():
+    ali = FakeAli()
+    dr = load_ecs(ali)
+    ali.recs = [{"RecordId": "r1", "RR": "starkeeper", "Type": "A",
+                 "Line": "default", "Value": "185.199.108.153"}]
+    mode, _ = dr.mode_starkeeper()
+    check(mode == "primary", "mode_starkeeper：A 记录即 primary（与契约/云侧一致，不看 IP 取值）")
+
+
 def main():
     # ecs_dr 模块级常量依赖 /opt 路径，仅做函数级调用，不启动服务
     for fn in (test_snap_keeps_starkeeper, test_set_cname_add_first,
                test_set_a_from_cname_rollback, test_restore_no_target,
-               test_api_error_streak):
+               test_api_error_streak, test_per_target_gate, test_bare_line_guard,
+               test_target_verdict_and_stats, test_mode_starkeeper_type_based):
         print("── %s" % fn.__name__)
         fn()
     print("=" * 60)

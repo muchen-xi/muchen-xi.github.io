@@ -6,7 +6,7 @@
 `ALI_ENDPOINT` 环境变量改道到本机 `mock_alidns.py`。
 
 ```bash
-# 一键全跑（约 5-6 分钟，含真实 CF/Vercel IP 探测）
+# 一键全跑（约 8-13 分钟，含真实 CF/Vercel IP 探测）
 python monitoring/tests/test_coop_scenarios.py
 
 # 只跑指定场景（开发调试用）
@@ -27,9 +27,10 @@ python monitoring/tests/test_failover_dns.py
 | 文件 | 说明 |
 |---|---|
 | `mock_alidns.py` | 假 Alidns 服务（内存 zone + 故障注入 + 调用统计），可内嵌可 CLI |
-| `test_coop_scenarios.py` | S0-S15 场景与断言（本文件是唯一入口） |
+| `test_coop_scenarios.py` | S0-S16 场景与断言（本文件是唯一入口） |
+| `test_ecs_dr_units.py` | `monitoring/ecs-node/ecs_dr.py` 离线单元回归：快照裁剪/先建后删/按目标切换/裸域告警/API 失败计数 |
 | `test_failover_dns.py` | `monitoring/scripts/failover-dns.py` 离线测试（SDK 桩 + 内存 zone，零网络）：health 跟随语义 F1-F6 |
-| `test_starkeeper_safety.py` | 另一条独立回归：`monitoring/scripts/starkeeper_dns.py` 的"零记录空窗"防护（与本套无关，单独运行） |
+| `test_starkeeper_safety.py` | `monitoring/scripts/starkeeper_dns.py` 的"零记录空窗"防护 + 响应 Code 校验 + 冲突/非冲突回退 + 分页参数（33 项，单独运行） |
 | `README.md` | 本文档 |
 
 ## 场景一览
@@ -52,6 +53,7 @@ python monitoring/tests/test_failover_dns.py
 | **S13** 缺陷 5（进程内） | backup 语义不评估切换、无告警噪音 | zone=Vercel + 快照主站黑洞，4 轮后 fails=4≥3（旧实现会进入"幂等保护拒绝"路径）：无"拒绝覆盖/幂等保护/以下目标不切换"warning、`AlertRecorder` 无 `switch_refused`、www 记录未动、`_dr-pi` 照写（verdict=unhealthy/lines=000/live=200）。对照：同进程把 zone 变黑洞（primary）跑 3 轮 → 出现"满足切换条件"且 zone 切到 Vercel |
 | **S14** 缺陷 1（进程内） | 快照优先取 last_good_ips、绝不写当前记录 | A：预置 `last_good_ips` + 一份数组为黑洞的旧快照 → `execute_backup` 后快照数组 = last_good_ips（黑洞未进入，优先于旧快照）；B：无 last_good + 有效旧快照 → 旧数组原样保留；C：两者皆无 → 只写 ts/who/dir、无任何数组（切换照常执行） |
 | **S15** health 跟随（进程内） | health 与 www 同切同恢复、不进会签板 | 前提 `DR_TARGETS=www`（health 不在配置中）；A：`execute_backup(["www"])` → www 与 health 两线路都 → Vercel（原地 update 无重复）、`_dr-snap` 无 health 键；B：`maybe_restore`（role=full/streak=3）→ health 复用 www 同线路已验证 IP 写回（与 www 同组 CF IP） |
+| **S16** API 抗抖动 | 只读重试/写不重试/告警分级 | 瞬时 5xx 重试后自愈；非幂等写不重试；连续 2 轮才告警；4xx 第 1 轮即告警 |
 
 ## mock_alidns.py
 

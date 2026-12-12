@@ -281,6 +281,29 @@ def _valid_ip_list(value) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(x, str) and x for x in value)
 
 
+def _probe_reachable(host: str, ips: list) -> list:
+    """只保留当前实测可达的 IP（快照是恢复目标，绝不能记录切换时的黑洞/被墙 IP）。"""
+    out = []
+    for ip in ips:
+        ip = str(ip).strip()
+        if not ip:
+            continue
+        try:
+            r = subprocess.run(
+                ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+                 "--resolve", f"{host}:443:{ip}", "--connect-timeout", "8", "--max-time", "12",
+                 f"https://{host}/"],
+                capture_output=True, text=True, timeout=20)
+            code = r.stdout.strip()
+            if code.isdigit() and 200 <= int(code) < 500:
+                out.append(ip)
+        except Exception:
+            continue
+        if len(out) >= 2:
+            break
+    return out
+
+
 def write_dr_snap(direction: str, source_ips: Optional[dict] = None) -> bool:
     """best-effort 写 _dr-snap（dir=backup/restore）。
 
@@ -591,7 +614,14 @@ def cmd_backup(
         for target in state_targets(targets):
             rr = target["rr"]
             line = target["line"]
-            state[state_key(rr, line)] = get_current_ips(client, rr, line)
+            # 只保存"切换时实测可达"的主站 IP：当前记录可能就是黑洞/被墙 IP，
+            # 直接写进快照会让恢复方回退到坏 IP（契约 §2.2）。
+            reachable = _probe_reachable(f"{rr}.{DOMAIN}", get_current_ips(client, rr, line))
+            if reachable:
+                state[state_key(rr, line)] = reachable
+            else:
+                print(f"⚠ {rr} ({line}) 当前记录均不可达，快照不写入该线路（保留旧快照/空）",
+                      file=sys.stderr)
 
     if dry_run:
         print(f"💾 [DRY RUN] 将保存状态到 {STATE_FILE}")

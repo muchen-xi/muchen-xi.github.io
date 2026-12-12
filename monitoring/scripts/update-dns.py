@@ -71,22 +71,26 @@ FAILOVER_TARGETS = {"www", "health", "pimanager"}
 
 
 def is_failover_backup() -> bool:
-    """容灾备份模式检测：读取 .failover_count.json，mode=backup 时跳过容灾目标更新。"""
+    """容灾非 primary 检测：mode 为 backup/mixed/empty 时跳过容灾目标更新。
+
+    2026-12-12 修复：旧实现只认 'backup'，mixed（一条线路已切、另一条未切）会被
+    优选流程继续改写，抹掉未完成的切换（契约 §四要求 mixed/empty 保持现状）。
+    """
     state_path = Path(__file__).resolve().parent.parent / ".failover_count.json"
     try:
         d = json.loads(state_path.read_text(encoding="utf-8"))
-        return d.get("mode") == "backup"
+        return d.get("mode") in ("backup", "mixed", "empty")
     except Exception:
         return False
 
 
 def is_starkeeper_backup() -> bool:
-    """星钥容灾备份模式检测：starkeeper_state.json mode=backup 时跳过 starkeeper 更新
+    """星钥非 primary 检测：starkeeper_state.json mode 为 backup/mixed/empty 时跳过更新
     （starkeeper 容灾时 default 线路被切为官方 CNAME，优选流程不得改回 A 记录）。"""
     state_path = Path(__file__).resolve().parent.parent / "starkeeper_state.json"
     try:
         d = json.loads(state_path.read_text(encoding="utf-8"))
-        return d.get("mode") == "backup"
+        return d.get("mode") in ("backup", "mixed", "empty")
     except Exception:
         return False
 
@@ -283,54 +287,43 @@ def set_ips(
         print(f"  [DRY RUN] {rr}.{DOMAIN} ({line}): {current_ips} → {new_ips}")
         return True
 
-    # 更新/新增
-    for i, ip in enumerate(new_ips):
-        if i < len(record_ids):
-            old = current_ips[i] if i < len(current_ips) else "?"
-            if old == ip:
-                # 同值更新会触发阿里云 DomainRecordDuplicate（400）
-                print(f"  跳过 #{i+1}: {old}（值未变）")
-                continue
-            # 更新现有记录
-            req = alidns_models.UpdateDomainRecordRequest(
-                record_id=record_ids[i],
-                rr=rr,
-                type="A",
-                value=ip,
-                line=line,
-                ttl=TTL,
-            )
-            client.update_domain_record(req)
-            print(f"  更新 #{i+1}: {old} → {ip}")
+    # 值保留收敛（2026-12-12）：已在位的 IP 不动，空闲槽位 Update/Add，最后删多余。
+    # 位置式 Update 会把两条记录改成同一 IP → 真实 API 报 DomainRecordDuplicate，
+    # 整轮 DNS 更新中断（与 starkeeper_dns.converge 同款修复）。
+    missing = list(dict.fromkeys(new_ips))
+    spare = []
+    for rid, cur in zip(record_ids, current_ips):
+        if cur in missing:
+            missing.remove(cur)      # 该值已在位，保留不动
         else:
-            # 新增记录
+            spare.append((rid, cur))
+    for i, ip in enumerate(missing):
+        if i < len(spare):
+            rid, old = spare[i]
+            req = alidns_models.UpdateDomainRecordRequest(
+                record_id=rid, rr=rr, type="A", value=ip, line=line, ttl=TTL)
+            client.update_domain_record(req)
+            print(f"  更新: {old} → {ip}")
+        else:
             req = alidns_models.AddDomainRecordRequest(
-                domain_name=DOMAIN,
-                rr=rr,
-                type="A",
-                value=ip,
-                line=line,
-                ttl=TTL,
-            )
+                domain_name=DOMAIN, rr=rr, type="A", value=ip, line=line, ttl=TTL)
             try:
                 client.add_domain_record(req)
-                print(f"  新增 #{i+1}: {ip}")
+                print(f"  新增: {ip}")
             except Exception as e:
                 if "DomainRecordDuplicate" in str(e):
-                    # 记录已存在（例如对位偏移时新 IP 已在 DNS 中），幂等跳过
-                    print(f"  跳过 #{i+1}: {ip}（已存在）")
+                    print(f"  跳过: {ip}（已存在）")
                 else:
                     raise
 
-    # 删除多余的旧记录
-    for j in range(len(new_ips), len(record_ids)):
+    # 删除多余的旧记录（此前的 Update/Add 已全部成功，线路始终有可用记录）
+    for rid, old in spare[len(missing):]:
         try:
-            req = alidns_models.DeleteDomainRecordRequest(record_id=record_ids[j])
+            req = alidns_models.DeleteDomainRecordRequest(record_id=rid)
             client.delete_domain_record(req)
-            old = current_ips[j] if j < len(current_ips) else "?"
             print(f"  删除多余: {old}")
         except Exception as e:
-            print(f"  删除 #{j+1} 失败: {e}")
+            print(f"  删除多余 {old} 失败: {e}")
 
     return True
 
@@ -358,26 +351,37 @@ def main():
     # 两级守卫：一级 = 仓库文件（快路径）；二级 = 权威 A 记录推导
     # （树莓派独立切换时仓库文件不会更新，必须靠权威记录兜住）。
     backup_mode = is_failover_backup()
+    derivation_failed = False
     if backup_mode:
-        print("⚠ 检测到容灾备份模式 (mode=backup) — 跳过 www/health/pimanager 更新，避免破坏容灾切换")
+        print("⚠ 检测到容灾非主站状态 (mode=backup/mixed/empty) — 跳过 www/health/pimanager 更新，避免破坏容灾切换")
     else:
         dr_mode = derive_mode_from_board(DR_BOARD_TARGET_WWW)
-        if dr_mode == "backup":
+        if dr_mode is None:
+            # fail-closed：权威推导失败（API 抖动/凭据）时本轮不写 DNS，
+            # 宁可少优化一轮，也不能覆盖可能正在进行的容灾切换。
             backup_mode = True
-            print("⚠ 权威记录显示主站处于容灾备站状态 — 跳过 www/health/pimanager 更新，避免破坏容灾切换")
-        elif dr_mode:
-            print(f"🔎 权威记录显示 www 模式为 {dr_mode}，继续优选更新")
+            derivation_failed = True
+            print("⚠ 权威状态推导失败 — 本轮冻结 www/health/pimanager 写入（fail-closed）")
+        elif dr_mode != "primary":
+            backup_mode = True
+            print(f"⚠ 权威记录显示主站处于 {dr_mode} 状态 — 跳过 www/health/pimanager 更新，避免破坏容灾切换")
+        else:
+            print("🔎 权威记录显示 www 模式为 primary，继续优选更新")
 
     starkeeper_backup = is_starkeeper_backup()
     if starkeeper_backup:
-        print("⚠ 星钥官网容灾备份模式 (starkeeper_state.json) — 跳过 starkeeper 更新")
+        print("⚠ 星钥官网容灾非主站状态 (starkeeper_state.json) — 跳过 starkeeper 更新")
     else:
         dr_mode = derive_mode_from_board(DR_BOARD_TARGET_STARKEEPER)
-        if dr_mode == "backup":
+        if dr_mode is None:
             starkeeper_backup = True
-            print("⚠ 权威记录显示星钥官网处于容灾备站状态 — 跳过 starkeeper 更新")
-        elif dr_mode:
-            print(f"🔎 权威记录显示 starkeeper 模式为 {dr_mode}，继续优选更新")
+            derivation_failed = True
+            print("⚠ 星钥权威状态推导失败 — 本轮冻结 starkeeper 写入（fail-closed）")
+        elif dr_mode != "primary":
+            starkeeper_backup = True
+            print(f"⚠ 权威记录显示星钥官网处于 {dr_mode} 状态 — 跳过 starkeeper 更新")
+        else:
+            print("🔎 权威记录显示 starkeeper 模式为 primary，继续优选更新")
 
     if dry_run:
         print("⚠ DRY RUN 模式 — 不会实际修改 DNS\n")
@@ -428,6 +432,10 @@ def main():
         if not ips:
             print(f"⚠ {rr}.{DOMAIN} ({line}): 无对应 IP，跳过")
             continue
+        if rr == "starkeeper":
+            # 与 starkeeper_dns.py 的 KEEP_N=2 保持一致：两套子系统写同一组记录时
+            # 数量语义必须相同，否则每轮互相裁剪/补建。
+            ips = ips[:2]
         if line == "oversea" and rr not in default_ok:
             print(f"⚠ {rr}.{DOMAIN} ({line}): 今天无 {rr} 的 default 线路数据，跳过 oversea 更新（避免仅剩 oversea 无兜底记录）")
             continue
@@ -437,7 +445,10 @@ def main():
             changed = True
 
     if not changed:
-        print("\n✅ 所有记录均为最新，无需更新")
+        if derivation_failed:
+            print("\n⚠ 权威状态推导失败：本轮按 fail-closed 冻结，未写入任何 DNS（不是『已是最新』）")
+        else:
+            print("\n✅ 所有记录均为最新，无需更新")
     elif not dry_run:
         print(f"\n✅ DNS 更新完成 @ {time.strftime('%Y-%m-%d %H:%M:%S')}")
 

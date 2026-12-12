@@ -34,6 +34,11 @@ jobs:
           # 与 CNAME 冲突（2026-09-12 演练缺陷 #4）。dr_board.py 缺失或 API/凭据故障时回退读本地文件（现行为）。
           FALLBACK=$(python3 -c "import json;print(json.load(open('monitoring/starkeeper_state.json')).get('mode','primary'))" 2>/dev/null || true)
           FALLBACK=${FALLBACK:-primary}
+          # 回退值来自可提交的状态文件：必须枚举校验后才能进入 outputs / shell
+          case "$FALLBACK" in
+            primary|backup|mixed|empty) ;;
+            *) FALLBACK=primary ;;
+          esac
           DERIVED=$(python3 monitoring/scripts/dr_board.py mode starkeeper 2>/dev/null || true)
           case "$DERIVED" in
             primary|backup|mixed|empty) ;;
@@ -56,6 +61,8 @@ jobs:
                   data = json.load(f)
           except Exception:
               data = {}
+          if not isinstance(data, dict):
+              data = {}
           data['mode'] = sys.argv[1]
           with open(path, 'w') as f:
               json.dump(data, f)
@@ -70,16 +77,30 @@ jobs:
       - name: 读取星钥监控状态
         id: state_file
         run: |
+          # 状态文件是可提交内容：所有值必须校验/夹取后再进 shell（防命令注入），
+          # 且 mode 只接受契约枚举，非法值按 primary 处理。
           python3 - <<'PY'
           import json, os
           try:
               d = json.load(open('monitoring/starkeeper_state.json'))
           except Exception:
               d = {}
+          if not isinstance(d, dict):
+              d = {}
+          mode = d.get('mode', 'primary')
+          if mode not in ('primary', 'backup', 'mixed', 'empty'):
+              mode = 'primary'
+
+          def _int(v):
+              try:
+                  return max(0, int(v))
+              except Exception:
+                  return 0
+
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f"fails={d.get('fails', 0)}\n")
-              f.write(f"healthy_streak={d.get('healthy_streak', 0)}\n")
-              f.write(f"mode={d.get('mode', 'primary')}\n")
+              f.write(f"fails={_int(d.get('fails', 0))}\n")
+              f.write(f"healthy_streak={_int(d.get('healthy_streak', 0))}\n")
+              f.write(f"mode={mode}\n")
           PY
 
       - name: 健康检查（权威解析直连探测）
@@ -88,59 +109,75 @@ jobs:
           ALI_KEY_ID: ${{ secrets.ALI_ACCESS_KEY_ID }}
           ALI_KEY_SECRET: ${{ secrets.ALI_ACCESS_KEY_SECRET }}
         run: |
-          if python3 monitoring/scripts/starkeeper_dns.py check; then
-            echo "healthy=true" >> $GITHUB_OUTPUT
-            echo "健康 (mode=${{ steps.dr_mode.outputs.mode || steps.state_file.outputs.mode }})"
-          else
-            echo "healthy=false" >> $GITHUB_OUTPUT
-            echo "::warning::不健康 (mode=${{ steps.dr_mode.outputs.mode || steps.state_file.outputs.mode }})"
-          fi
+          # 退出码约定（starkeeper_dns.py）：0=healthy, 1=unhealthy, 2=查询/API 失败。
+          # 查询失败 ≠ 站点故障（契约 §五.5）：必须冻结计数，绝不能计一次失败触发切换。
+          RC=0
+          python3 monitoring/scripts/starkeeper_dns.py check || RC=$?
+          case "$RC" in
+            0)
+              echo "healthy=true" >> "$GITHUB_OUTPUT"
+              echo "健康 (mode=${{ steps.dr_mode.outputs.mode || steps.state_file.outputs.mode }})"
+              ;;
+            2)
+              echo "healthy=unknown" >> "$GITHUB_OUTPUT"
+              echo "::warning::权威查询/API 失败 — 本轮冻结计数，不切换/不恢复"
+              ;;
+            *)
+              echo "healthy=false" >> "$GITHUB_OUTPUT"
+              echo "::warning::不健康 (mode=${{ steps.dr_mode.outputs.mode || steps.state_file.outputs.mode }})"
+              ;;
+          esac
 
       - name: 决策（计数 + 容灾/恢复/轮换）
         id: decision
         env:
           ALI_KEY_ID: ${{ secrets.ALI_ACCESS_KEY_ID }}
           ALI_KEY_SECRET: ${{ secrets.ALI_ACCESS_KEY_SECRET }}
+          # 经 env 传值而不是把 ${{ }} 直接内插进 shell —— 状态文件/输出都是仓库可控内容
+          FILE_FAILS: ${{ steps.state_file.outputs.fails }}
+          FILE_STREAK: ${{ steps.state_file.outputs.healthy_streak }}
+          MODE: ${{ steps.dr_mode.outputs.mode || steps.state_file.outputs.mode }}
+          FILE_MODE: ${{ steps.dr_mode.outputs.file_mode || steps.state_file.outputs.mode }}
+          HEALTHY: ${{ steps.check.outputs.healthy }}
+          FORCE_RESTORE: ${{ github.event.inputs.force_restore }}
         run: |
-          FAILS="${{ steps.state_file.outputs.fails }}"
-          STREAK="${{ steps.state_file.outputs.healthy_streak }}"
-          MODE="${{ steps.dr_mode.outputs.mode || steps.state_file.outputs.mode }}"
-          FILE_MODE="${{ steps.dr_mode.outputs.file_mode || steps.state_file.outputs.mode }}"
-          HEALTHY="${{ steps.check.outputs.healthy }}"
+          FAILS="$FILE_FAILS"
+          STREAK="$FILE_STREAK"
           ACTION=none
           NEW_FAILS=$FAILS
           NEW_STREAK=$STREAK
           NEW_MODE=$MODE
-          # 契约 §五.3 + 2026-09-12 演练缺陷 #4：权威推导 mode 与文件旧 mode 不一致（如树莓派
-          # 已切 CNAME 而云侧文件仍写 primary）时计数归零，防止 fails/healthy_streak 跨模式继承
-          # （备份模式第一轮就满足 streak>=3 会跳过"连续 3 次确认"立即恢复，放大拉锯风险）。
-          if [ "$MODE" != "$FILE_MODE" ]; then
-            echo "::warning::权威推导 mode=$MODE 与文件旧 mode=$FILE_MODE 不一致 — fails/healthy_streak 归零"
-            FAILS=0
-            STREAK=0
-            NEW_FAILS=0
-            NEW_STREAK=0
-          fi
-          if [ "$MODE" = "mixed" ] || [ "$MODE" = "empty" ]; then
-            # 契约 §四：mixed/empty 一律保持现状，不切换也不恢复，只告警（与 failover-monitor 一致）
-            if [ "$HEALTHY" = "true" ]; then
+          if [ "$HEALTHY" = "unknown" ]; then
+            # 查询/API 失败：冻结计数（等价于契约里的"查询失败 ≠ 无记录"）
+            echo "::warning::健康检查查询失败 — 本轮冻结 fails/healthy_streak（保持 $NEW_MODE）"
+          else
+            # 契约 §五.3 + 2026-09-12 演练缺陷 #4：权威推导 mode 与文件旧 mode 不一致（如树莓派
+            # 已切 CNAME 而云侧文件仍写 primary）时计数归零，防止 fails/healthy_streak 跨模式继承
+            # （备份模式第一轮就满足 streak>=3 会跳过"连续 3 次确认"立即恢复，放大拉锯风险）。
+            if [ "$MODE" != "$FILE_MODE" ]; then
+              echo "::warning::权威推导 mode=$MODE 与文件旧 mode=$FILE_MODE 不一致 — fails/healthy_streak 归零"
+              FAILS=0
+              STREAK=0
               NEW_FAILS=0
-              NEW_STREAK=$((STREAK + 1))
-            else
-              NEW_FAILS=$((FAILS + 1))
               NEW_STREAK=0
             fi
-            echo "::warning::权威状态为 $MODE — 保持现状，本轮不触发切换/恢复"
-          elif [ "$HEALTHY" = "true" ]; then
-            NEW_FAILS=0
-            if [ "$MODE" = "primary" ]; then
+            if [ "$MODE" = "mixed" ] || [ "$MODE" = "empty" ]; then
+              # 契约 §四：mixed/empty 一律保持现状，不切换也不恢复，只告警（与 failover-monitor 一致）
+              if [ "$HEALTHY" = "true" ]; then
+                NEW_FAILS=0
+                NEW_STREAK=$((STREAK + 1))
+              else
+                NEW_FAILS=$((FAILS + 1))
+                NEW_STREAK=0
+              fi
+              echo "::warning::权威状态为 $MODE — 保持现状，本轮不触发切换/恢复"
+            elif [ "$HEALTHY" = "true" ]; then
+              NEW_FAILS=0
               NEW_STREAK=$((STREAK + 1))
-            else
-              NEW_STREAK=$((STREAK + 1))
-              if [ "$NEW_STREAK" -ge 3 ]; then
-                # 容灾期间官方入口连续健康 → 恢复优选 IP 直连（restore 内置候选池可达性验证）
+              if [ "$MODE" = "backup" ] && [ "$NEW_STREAK" -ge 3 ]; then
+                # 容灾期间主站路径连续健康 → 恢复优选 IP 直连（restore 内置候选池可达性验证）
                 GATE_OK=1
-                if [ "${{ github.event.inputs.force_restore }}" = "true" ]; then
+                if [ "$FORCE_RESTORE" = "true" ]; then
                   echo "::warning::force_restore=true — 跳过国内观察者闸门，强制恢复主站"
                 else
                   # 恢复闸门：对方（树莓派，国内视角）明确 unhealthy 则不恢复；stale/absent 降级放行
@@ -171,13 +208,35 @@ jobs:
                   fi
                 fi
                 if [ "$GATE_OK" = "1" ]; then
-                  echo "恢复条件满足 (healthy_streak=$NEW_STREAK)，尝试 restore"
-                  if python3 monitoring/scripts/starkeeper_dns.py restore; then
-                    ACTION=restore
-                    NEW_MODE=primary
-                    NEW_STREAK=0
+                  # 契约 §四：恢复前校验 _dr-snap.ts 的最小驻留（1800s）。快照缺失 = 无法确认，
+                  # 一律不自动恢复（树莓派侧仍有独立恢复路径）。
+                  DWELL=$(python3 - <<'PY'
+          import json, sys, time
+          sys.path.insert(0, 'monitoring/scripts')
+          try:
+              import dr_board
+              raw = dr_board.read_record_value('_dr-snap')
+              data = json.loads(raw or '')
+              ts = dr_board.parse_ts((data or {}).get('ts'))
+              print(int(time.time() - ts) if ts else -1)
+          except Exception:
+              print(-1)
+          PY
+          )
+                  if [ "$DWELL" -ge 1800 ] 2>/dev/null; then
+                    echo "恢复条件满足 (healthy_streak=$NEW_STREAK, dwell=${DWELL}s)，尝试 restore"
+                    RST_RC=0
+                    python3 monitoring/scripts/starkeeper_dns.py restore || RST_RC=$?
+                    if [ "$RST_RC" -eq 0 ]; then
+                      ACTION=restore
+                      NEW_MODE=primary
+                      NEW_STREAK=0
+                    else
+                      echo "::warning::restore 失败（候选池不可达/写入失败），保持 backup"
+                      NEW_STREAK=0
+                    fi
                   else
-                    echo "::warning::restore 失败（候选池不可达），保持 backup"
+                    echo "::warning::最小驻留未满足或快照缺失（dwell=${DWELL}s < 1800s）— 跳过自动恢复"
                     NEW_STREAK=0
                   fi
                 else
@@ -185,27 +244,39 @@ jobs:
                   NEW_STREAK=0
                 fi
               fi
-            fi
-          else
-            NEW_STREAK=0
-            NEW_FAILS=$((FAILS + 1))
-            if [ "$MODE" = "primary" ] && [ "$NEW_FAILS" -ge 3 ]; then
-              # 连续 3 次失败：先尝试换优选 IP（IP 失效是常见故障）；换不动再切官方 CNAME 兜底
-              echo "连续 $NEW_FAILS 次失败，尝试轮换优选 IP"
-              if python3 monitoring/scripts/starkeeper_dns.py rotate; then
-                ACTION=rotate
-                NEW_FAILS=0
-                echo "IP 轮换成功，继续 primary"
-              else
-                echo "::warning::候选池不可达，切官方 CNAME 容灾"
-                python3 monitoring/scripts/starkeeper_dns.py backup
-                ACTION=backup
-                NEW_MODE=backup
-                NEW_FAILS=0
+            else
+              NEW_STREAK=0
+              NEW_FAILS=$((FAILS + 1))
+              if [ "$MODE" = "primary" ] && [ "$NEW_FAILS" -ge 3 ]; then
+                # 连续 3 次失败：先尝试换优选 IP（IP 失效是常见故障）；换不动再切官方 CNAME 兜底
+                echo "连续 $NEW_FAILS 次失败，尝试轮换优选 IP"
+                ROT_RC=0
+                python3 monitoring/scripts/starkeeper_dns.py rotate || ROT_RC=$?
+                if [ "$ROT_RC" -eq 0 ]; then
+                  ACTION=rotate
+                  NEW_FAILS=0
+                  echo "IP 轮换成功，继续 primary"
+                elif [ "$ROT_RC" -eq 2 ]; then
+                  # 写记录失败（API 故障）≠ 候选池不可达：不得因此切备站压制真实问题
+                  echo "::warning::rotate 写记录失败（API 故障）— 保持现状，下轮重试"
+                  ACTION=rotate-failed
+                else
+                  echo "::warning::候选池不可达，切官方 CNAME 容灾"
+                  BCK_RC=0
+                  python3 monitoring/scripts/starkeeper_dns.py backup || BCK_RC=$?
+                  if [ "$BCK_RC" -eq 0 ]; then
+                    ACTION=backup
+                    NEW_MODE=backup
+                    NEW_FAILS=0
+                  else
+                    echo "::warning::backup 失败（记录未被删光或有 API 故障）— 保持现状，下轮重试"
+                    ACTION=backup-failed
+                  fi
+                fi
               fi
             fi
           fi
-          echo "action=$ACTION" >> $GITHUB_OUTPUT
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
           python3 - "$NEW_MODE" "$NEW_FAILS" "$NEW_STREAK" <<'PY'
           import json, sys
           d = {"mode": sys.argv[1], "fails": int(sys.argv[2]), "healthy_streak": int(sys.argv[3])}
@@ -219,24 +290,36 @@ jobs:
         env:
           ALI_KEY_ID: ${{ secrets.ALI_ACCESS_KEY_ID }}
           ALI_KEY_SECRET: ${{ secrets.ALI_ACCESS_KEY_SECRET }}
+          MODE: ${{ steps.dr_mode.outputs.mode || steps.state_file.outputs.mode }}
         run: |
           HEALTHY="${{ steps.check.outputs.healthy }}"
           ACTION="${{ steps.decision.outputs.action }}"
           if [ "$HEALTHY" = "false" ]; then
             python3 monitoring/scripts/monitor_logger.py failover-check --status fail --http-code 000
           fi
+          if [ "$HEALTHY" = "unknown" ]; then
+            # 契约 §五.5：查询失败必须留痕（连续 API 故障不能无声无息）
+            python3 monitoring/scripts/monitor_logger.py failover-check --status missed --http-code 000 || true
+          fi
+          if [ "$MODE" = "empty" ]; then
+            # default 线路零记录 = 国内 NXDOMAIN；workflow 只保持现状，必须显式告警留痕
+            echo "::error::starkeeper default 线路零记录（mode=empty）— 站点 NXDOMAIN 风险，需人工介入"
+            python3 monitoring/scripts/monitor_logger.py dr-observer --verdict unhealthy --target starkeeper --detail "starkeeper default 零记录(empty)，自动流程只保持现状，需人工修复" || true
+          fi
           case "$ACTION" in
             backup|restore)
-              python3 monitoring/scripts/monitor_logger.py failover-action --action "$ACTION"
+              python3 monitoring/scripts/monitor_logger.py failover-action --action "$ACTION" --target starkeeper
               ;;
             rotate)
-              python3 monitoring/scripts/monitor_logger.py failover-action --action rotate
+              python3 monitoring/scripts/monitor_logger.py failover-action --action rotate --target starkeeper
+              ;;
+            backup-failed|rotate-failed)
+              python3 monitoring/scripts/monitor_logger.py failover-action --action "$ACTION" --target starkeeper || true
               ;;
           esac
 
       - name: 提交状态与日志
         if: always()
-        continue-on-error: true
         run: |
           git config user.name "muchen-xi"
           git config user.email "134781235+muchen-xi@users.noreply.github.com"
@@ -245,7 +328,17 @@ jobs:
           if git diff --cached --quiet; then
             echo "无变更"
           else
-            git pull --rebase --autostash origin HEAD 2>/dev/null || true
             git commit -m "📡 星钥官网监控状态"
-            git push
+            # 与 failover-monitor 等其它 workflow 并发 push 时 rebase/push 可能被拒：
+            # 重试 3 次（失败不能静默吞掉，否则状态文件永远落后于权威 DNS）
+            OK=0
+            for i in 1 2 3; do
+              git pull --rebase --autostash origin HEAD 2>/dev/null || true
+              if git push; then OK=1; break; fi
+              sleep 5
+            done
+            if [ "$OK" != "1" ]; then
+              echo "::error::状态提交 push 连续 3 次失败 — 状态文件与权威 DNS 可能已分叉"
+              exit 1
+            fi
           fi

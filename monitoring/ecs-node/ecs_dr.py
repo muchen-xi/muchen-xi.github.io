@@ -158,12 +158,18 @@ def notify_dedup(st, sig, title, body, cooldown=1800):
 
     2026-11-17 事故中 RESTORE-FAIL 每 5 分钟重发、连续 2.5 小时；状态没有变化时
     重复告警只会淹没真正的信息。签名由调用方用「动作 + 错误摘要」构造。
+
+    2026-12-12：改为按签名独立计时（alert_epochs 字典）。旧实现只记 last_alert，
+    裸域告警与切换失败告警交替出现时会互相覆盖对方的时间戳 → 每轮都重发。
     """
     now = time.time()
-    prev = st.get("last_alert") or {}
-    if prev.get("sig") == sig and now - float(prev.get("epoch") or 0) < cooldown:
+    epochs = st.setdefault("alert_epochs", {})
+    prev = float(epochs.get(sig) or 0)
+    if prev and now - prev < cooldown:
         log("NOTIFY-SKIP 重复告警 %s（%ds 内已发过）" % (sig, cooldown))
         return False
+    epochs[sig] = now
+    # 兼容旧巡检/状态文件里的字段
     st["last_alert"] = {"sig": sig, "epoch": now}
     return notify(title, body)
 
@@ -256,11 +262,14 @@ def unescape_txt(value):
     return value.replace('\\"', '"').replace("\\\\", "\\")
 
 
-def read_board(name):
+def read_board(name, strict=False):
+    """读会签 TXT。strict=True 时 API 失败向上抛（调用方需区分「不存在」与「查询失败」）。"""
     try:
         raw = unescape_txt(ali.get_txt(name + "." + DOMAIN, DOMAIN))
     except Exception as e:
         log("BOARD-READ-FAIL %s: %s" % (name, e))
+        if strict:
+            raise
         return {}
     if not raw:
         return {}
@@ -406,20 +415,23 @@ def mode_www():
 
 
 def mode_starkeeper():
+    """按契约 §一推导 starkeeper 状态：只看 default 线路记录类型。
+
+    2026-12-12 修复：旧实现额外把 A 记录的 Value 与 BACKUP_SET 比较（A 值属于备站
+    IP 集 → backup），与 dr_board / dr_agent 的「有 A 即 primary」不一致，会让同一份
+    DNS 在 ECS 与云侧/树莓派之间得到不同的 mode，产生相反的写动作。
+    契约判据是类型存在性，与 IP 取值无关。
+    """
     recs = records_for("starkeeper", "default")
     a = [str(r.get("Value")) for r in recs if str(r.get("Type", "")).upper() == "A"]
     c = [str(r.get("Value")) for r in recs if str(r.get("Type", "")).upper() == "CNAME"]
-    if not a and not c:
-        return "empty", a
-    if c and not a:
+    if a and c:
+        return "mixed", a
+    if c:
         return "backup", a
-    if a and not c:
-        if all(ip in BACKUP_SET for ip in a):
-            return "backup", a
-        if any(ip in BACKUP_SET for ip in a):
-            return "mixed", a
+    if a:
         return "primary", a
-    return "mixed", a
+    return "empty", a
 
 
 def aggregate(m1, m2):
@@ -498,8 +510,15 @@ def snapshot_arrays(st):
 
 
 def write_snap(direction, arrays):
-    """写 _dr-snap：优先 last_good_ips（arrays），缺失才沿用既有有效数组（契约 2.2）。"""
-    existing = read_board("_dr-snap")
+    """写 _dr-snap：优先 last_good_ips（arrays），缺失才沿用既有有效数组（契约 2.2）。
+
+    读不到旧快照（API 失败）时放弃写入：用残缺数组覆盖会抹掉其它目标的恢复目标。
+    """
+    try:
+        existing = read_board("_dr-snap", strict=True)
+    except Exception as e:
+        log("SNAP-WRITE-SKIP 读取旧快照失败，放弃写入（避免覆盖）: %s" % e)
+        return False
     snap = {"v": 1, "ts": utc_now(), "who": "ecs", "dir": direction}
     for key in ("www", "www_oversea", "starkeeper"):
         if valid_ips(arrays.get(key)):
@@ -545,7 +564,13 @@ def peer_verdict(name):
     ts = parse_ts(data.get("ts"))
     if ts is None:
         return "unknown"
-    if time.time() - ts > PEER_MAX_AGE:
+    max_age = PEER_MAX_AGE
+    # 写入方可声明真实写入周期 ma（GitHub schedule 常被限流到每天数次），
+    # 与树莓派 peer_verdict / dr_board.evaluate_peer 同语义（上限 12h）。
+    ma = data.get("ma")
+    if isinstance(ma, (int, float)) and not isinstance(ma, bool) and ma > 0:
+        max_age = min(max(max_age, int(ma)), 43200)
+    if time.time() - ts > max_age:
         return "stale"
     verdict = data.get("verdict")
     if verdict in ("healthy", "unhealthy"):
@@ -555,7 +580,104 @@ def peer_verdict(name):
 
 # ───────────────────────── 完整探测 ─────────────────────────
 
+def _target_verdict(mode, codes, net, api_error=False):
+    """单个目标的判定：只依据该目标自己的探测结果（codes 为该目标全部线路码）。"""
+    if api_error or net == "broken":
+        return "unknown"
+    if mode == "empty":
+        return "unhealthy"          # 无记录 = 无法提供任何服务
+    if mode == "unknown":
+        return "unknown"
+    if not codes:
+        return "unknown"            # backup/mixed 但快照无对应 IP：无从判断
+    for c in codes.values():
+        text = str(c)
+        # "000" 是探测层约定的不可达哨兵值，不能按 HTTP 0 当作健康
+        if not (text.isdigit() and int(text) != 0 and int(text) < 500):
+            return "unhealthy"
+    return "healthy"
+
+
+def update_target_stats(st, target_modes, target_verdicts):
+    """按目标维护 fails/streak（目标自身 mode 迁移时归零），并镜像到全局键供展示。
+
+    首次创建计数时从旧版全局 fails/streak 迁移（仅当旧 aggregate mode 与当前
+    目标 mode 一致），升级/重启后不丢已累计的连续失败/健康。
+    """
+    stats = st.setdefault("target_stats", {})
+    legacy_mode = st.get("mode")
+    try:
+        legacy_fails = int(st.get("fails") or 0)
+        legacy_streak = int(st.get("streak") or 0)
+    except (TypeError, ValueError):
+        legacy_fails = legacy_streak = 0
+    for target, mode in target_modes.items():
+        if target not in stats:
+            same = legacy_mode == mode
+            stats[target] = {"mode": mode,
+                             "fails": legacy_fails if same else 0,
+                             "streak": legacy_streak if same else 0}
+        rec = stats[target]
+        if rec.get("mode") != mode:
+            if rec.get("fails") or rec.get("streak"):
+                log("%s MODE %s → %s（fails/streak 归零）" % (target, rec.get("mode", "?"), mode))
+            rec["mode"] = mode
+            rec["fails"] = 0
+            rec["streak"] = 0
+        verdict = target_verdicts.get(target, "unknown")
+        if verdict == "healthy":
+            rec["streak"] = int(rec.get("streak", 0)) + 1
+            rec["fails"] = 0
+        elif verdict == "unhealthy":
+            rec["fails"] = int(rec.get("fails", 0)) + 1
+            rec["streak"] = 0
+        # unknown：冻结计数
+    known = [stats[t] for t in target_modes if isinstance(stats.get(t), dict)]
+    if known:  # 全局键仅作展示镜像：最坏目标决定 fails，最好目标决定 streak
+        st["fails"] = max(int(x.get("fails", 0)) for x in known)
+        st["streak"] = min(int(x.get("streak", 0)) for x in known)
+
+
+def peer_verdict_target(name, target):
+    """目标感知的 peer 判定（契约 §三）：优先看 lines 里该目标的条目，缺失才回退 verdict。
+
+    2026-12-12：旧恢复闸门读整条 verdict，任一目标不健康会阻断所有目标的恢复。
+    """
+    data = read_board(name)
+    if not data:
+        return "absent"
+    ts = parse_ts(data.get("ts"))
+    if ts is None:
+        return "unknown"
+    max_age = PEER_MAX_AGE
+    ma = data.get("ma")
+    if isinstance(ma, (int, float)) and not isinstance(ma, bool) and ma > 0:
+        max_age = min(max(max_age, int(ma)), 43200)
+    if time.time() - ts > max_age:
+        return "stale"
+    lines = data.get("lines")
+    if isinstance(lines, dict):
+        keys = [k for k in lines
+                if isinstance(k, str) and (k == target or k.startswith(target + "."))]
+        if keys:
+            for k in keys:
+                code = str(lines.get(k, "")).strip()
+                if code == "000" or not code.isdigit() or int(code) >= 500:
+                    return "unhealthy"
+            return "healthy"
+    verdict = data.get("verdict")
+    if verdict in ("healthy", "unhealthy"):
+        return verdict
+    return "unknown"
+
+
 def full_probe(st, live=True):
+    """一轮完整探测：按目标分别探测（primary→权威记录，backup/mixed→快照主站 IP）。
+
+    2026-12-12 修复：旧实现把 www 与 starkeeper 聚合成单一 mode/verdict——任一目标
+    处于 backup/empty 就会让另一个仍为 primary 的目标既不被探测、也永远不切换。
+    现在探测与 fails/streak 计数都按目标进行；aggregate mode 只用于展示/告警。
+    """
     try:
         mw, www_d, www_o = mode_www()
         ms_, star_ips = mode_starkeeper()
@@ -564,84 +686,108 @@ def full_probe(st, live=True):
         log("API-FAIL 权威记录读取失败（冻结计数）: %s" % e)
         return None
 
+    target_modes = {"www": mw, "starkeeper": ms_}
     mode = aggregate(mw, ms_)
-    if st.get("mode") != mode:
-        log("MODE %s → %s（fails/streak 归零）" % (st.get("mode", "?"), mode))
-        st["fails"] = 0
-        st["streak"] = 0
-        st["mode"] = mode
 
-    # 探测目标：primary 看权威记录；backup/mixed 看快照里的主站 IP
-    if mode == "primary":
-        lines = {
-            "www.default": (www_d, HOST_WWW),
-            "www.oversea": (www_o, HOST_WWW),
-            "starkeeper": (star_ips, HOST_STAR),
-        }
-    else:
-        snap = read_board("_dr-snap")
-        lines = {}
-        for key, host in (("www", HOST_WWW), ("www_oversea", HOST_WWW),
-                          ("starkeeper", HOST_STAR)):
-            ips = snap.get(key) or []
+    snap = {}
+    if mw != "primary" or ms_ != "primary":
+        try:
+            snap = read_board("_dr-snap", strict=True)
+        except Exception as e:
+            st["last_api_error"] = "snapshot: %s" % e
+            log("API-FAIL 快照读取失败（冻结计数）: %s" % e)
+            return None
+
+    plans = {}
+    if mw == "primary":
+        plans["www"] = {"www.default": (www_d, HOST_WWW),
+                        "www.oversea": (www_o, HOST_WWW)}
+    elif mw in ("backup", "mixed"):
+        plans["www"] = {}
+        for key, host in (("www", HOST_WWW), ("www_oversea", HOST_WWW)):
+            ips = snap.get(key)
             if valid_ips(ips):
-                lines[key] = (list(ips), host)
+                plans["www"][key] = (list(ips), host)
+    else:
+        plans["www"] = {}
+    if ms_ == "primary":
+        plans["starkeeper"] = {"starkeeper": (star_ips, HOST_STAR)}
+    elif ms_ in ("backup", "mixed"):
+        ips = snap.get("starkeeper")
+        plans["starkeeper"] = ({"starkeeper": (list(ips), HOST_STAR)}
+                               if valid_ips(ips) else {})
+    else:
+        plans["starkeeper"] = {}
 
+    flat_plan = {}
+    for lines in plans.values():
+        flat_plan.update(lines)
     results = {}
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = {k: ex.submit(probe_line, ips, host) for k, (ips, host) in lines.items()}
+        futs = {k: ex.submit(probe_line, ips, host) for k, (ips, host) in flat_plan.items()}
         for k, f in futs.items():
             results[k] = f.result()
 
     net = "ok" if self_net_ok() else "broken"
-    if not results:
-        verdict = "unknown"
-    elif any(not r["healthy"] for r in results.values()):
-        verdict = "unhealthy"
-    else:
-        verdict = "healthy"
 
-    # 记录最后一次健康的权威 IP（仅 primary 语义、且不含备站 IP）
-    # 每线只留 2 个：快照 3 键 × 2 IP ≈ 200B，天然装进 255B，避免触发裁剪丢键。
-    if mode == "primary" and verdict == "healthy":
+    target_verdicts = {}
+    for target, lines in plans.items():
+        codes = {}
+        for key in lines:
+            codes.update((results.get(key) or {}).get("codes") or {})
+        target_verdicts[target] = _target_verdict(target_modes[target], codes, net)
+
+    # 记录最后一次健康的权威 IP（仅该目标 verdict=healthy、且不含备站 IP）；每线只留 2 个
+    # 2026-12-12：必须按目标 verdict 判定——旧条件只用 net，探测全 000（黑洞/被墙）时
+    # 也会把当前坏 IP 记入 last_good_ips，切换后又被当恢复目标写进快照（污染闭环）。
+    if net == "ok":
         lg = st.setdefault("last_good_ips", {})
-        if valid_ips(www_d) and not any(ip in BACKUP_SET for ip in www_d):
-            lg["www"] = list(www_d)[:2]
-        if valid_ips(www_o) and not any(ip in BACKUP_SET for ip in www_o):
-            lg["www_oversea"] = list(www_o)[:2]
-        if valid_ips(star_ips) and not any(ip in BACKUP_SET for ip in star_ips):
+        if target_verdicts.get("www") == "healthy":
+            if valid_ips(www_d) and not any(ip in BACKUP_SET for ip in www_d):
+                lg["www"] = list(www_d)[:2]
+            if valid_ips(www_o) and not any(ip in BACKUP_SET for ip in www_o):
+                lg["www_oversea"] = list(www_o)[:2]
+        if target_verdicts.get("starkeeper") == "healthy" and valid_ips(star_ips) \
+                and not any(ip in BACKUP_SET for ip in star_ips):
             lg["starkeeper"] = list(star_ips)[:2]
 
-    # 快照无任何主站 IP：backup/mixed 下 lines 为空 → verdict 恒 unknown → 恢复永不触发。
-    # 契约允许 bare 快照，但必须显式告警一次（此前完全静默，运维只看到一直停在备站）。
-    if mode in ("backup", "mixed") and not lines:
+    # 快照无对应主站 IP：该目标恢复判定不可用，必须显式告警一次
+    missing = [t for t, m in target_modes.items() if m in ("backup", "mixed")
+               and not plans.get(t)]
+    if missing:
         if not st.get("snap_missing_alerted"):
             st["snap_missing_alerted"] = True
             notify("服务器故障: 容灾快照缺失，自动恢复不可用",
-                   "mode=%s 且 _dr-snap 无任何主站 IP 数组。\n"
-                   "恢复判定无法运行，需人工补快照或手动改回 DNS。" % mode)
-        log("SNAP-MISSING mode=%s（lines 为空，恢复判定不可用）" % mode)
+                   "目标 %s 处于 backup/mixed 且 _dr-snap 无对应主站 IP。\n"
+                   "恢复判定无法运行，需人工补快照或手动改回 DNS。" % ",".join(missing))
+        log("SNAP-MISSING %s（恢复判定不可用）" % ",".join(missing))
     elif st.get("snap_missing_alerted"):
         st.pop("snap_missing_alerted", None)
 
-    if verdict == "unhealthy":
-        st["fails"] = int(st.get("fails", 0)) + 1
-        st["streak"] = 0
-    elif verdict == "healthy":
-        st["streak"] = int(st.get("streak", 0)) + 1
-        st["fails"] = 0
-    # unknown：冻结计数
+    update_target_stats(st, target_modes, target_verdicts)
+
+    vals = list(target_verdicts.values())
+    if any(v == "unhealthy" for v in vals):
+        verdict = "unhealthy"
+    elif any(v == "unknown" for v in vals):
+        verdict = "unknown"
+    else:
+        verdict = "healthy"
 
     st["last_verdict"] = verdict
     st["last_net"] = net
     st["last_lines"] = {k: (";".join("%s=%s" % (ip, code) for ip, code in v["codes"].items())
                             if v["codes"] else "none")
                         for k, v in results.items()}
-    st["target_modes"] = {"www": mw, "starkeeper": ms_}
+    st["target_modes"] = dict(target_modes)
+    st["last_target_verdicts"] = dict(target_verdicts)
+    st["mode"] = mode
     st["seq"] = int(st.get("seq", 0)) + 1
 
-    log("FULL mode=%s verdict=%s net=%s fails=%d streak=%d lines=%s" % (
-        mode, verdict, net, int(st.get("fails", 0)), int(st.get("streak", 0)),
+    log("FULL mode=%s verdict=%s net=%s targets=%s fails=%d streak=%d lines=%s" % (
+        mode, verdict, net,
+        ",".join("%s:%s/%s" % (t, target_modes[t], target_verdicts[t]) for t in target_modes),
+        int(st.get("fails", 0)), int(st.get("streak", 0)),
         ", ".join("%s:%s" % (k, v["codes"]) for k, v in results.items()) or "无"))
 
     if live:
@@ -655,8 +801,9 @@ def full_probe(st, live=True):
     else:
         log("DRY 不写会签板 _dr-ecs")
     return {"mode": mode, "verdict": verdict, "net": net,
-            "target_modes": {"www": mw, "starkeeper": ms_},
-            "lines": results, "snap": read_board("_dr-snap")}
+            "target_modes": dict(target_modes),
+            "target_verdicts": dict(target_verdicts),
+            "lines": results, "snap": snap, "plans": plans}
 
 
 # ───────────────────────── 切换 / 恢复 ─────────────────────────
@@ -670,10 +817,41 @@ def verify_ips(ips, host):
     return ok
 
 
+def _line_empty(rr, line="default"):
+    try:
+        return not records_for(rr, line)
+    except Exception:
+        return None
+
+
+def _guard_bare_line(st, rr, line="default"):
+    """切换/恢复失败后检查线路是否零记录；零记录必须显式告警（去重）。"""
+    empty = _line_empty(rr, line)
+    if empty:
+        notify_dedup(st, "bare:" + rr + ":" + line,
+                     "服务器故障: DNS 线路无记录（裸域风险）",
+                     "%s.%s 的 %s 线路当前没有任何记录 —— 国内解析会直接失败。\n"
+                     "请立即人工在控制台补 A/CNAME 记录（参照 README 手动恢复手册）。"
+                     % (rr, DOMAIN, line))
+    return empty
+
+
+def _mirror_stats(st):
+    """把按目标的 fails/streak 镜像到全局键（展示/兼容旧巡检用）。"""
+    stats = st.get("target_stats") or {}
+    known = [v for v in stats.values() if isinstance(v, dict)]
+    if known:
+        st["fails"] = max(int(x.get("fails", 0)) for x in known)
+        st["streak"] = min(int(x.get("streak", 0)) for x in known)
+
+
 def maybe_switch(st, res, live):
-    if res["mode"] != "primary":
-        return False
-    if int(st.get("fails", 0)) < FAILS_TO_SWITCH:
+    """切换判定：按目标独立评估（目标自身 primary + 自身 fails 达标 + 网络正常）。"""
+    stats = st.get("target_stats") or {}
+    targets = [t for t, m in res.get("target_modes", {}).items()
+               if m == "primary"
+               and int((stats.get(t) or {}).get("fails", 0)) >= FAILS_TO_SWITCH]
+    if not targets:
         return False
     if res["net"] != "ok":
         log("SWITCH-SKIP 自身网络异常")
@@ -683,18 +861,17 @@ def maybe_switch(st, res, live):
         log("SWITCH-SKIP 距上次切换不足 %ds" % SWITCH_DEBOUNCE)
         return False
 
-    targets = [t for t, m in res["target_modes"].items() if m == "primary"]
-    if not targets:
-        log("SWITCH-SKIP 无 primary 目标")
-        return False
-    log("SWITCH 计划切换: %s（连续 %d 次不健康）" % (",".join(targets), st["fails"]))
+    log("SWITCH 计划切换: %s（各自连续不健康: %s）" % (
+        ",".join(targets),
+        ",".join("%s=%d" % (t, int((stats.get(t) or {}).get("fails", 0))) for t in targets)))
     if not live:
         log("DRY 将切换 %s；快照数组=%s" % (targets, snapshot_arrays(st)))
         return False
 
     write_snap("backup", snapshot_arrays(st))
-    changes, errors = [], []
+    changes, errors, switched = [], [], []
     for t in targets:
+        target_errors = []
         try:
             if t == "www":
                 # rr × line 各自兜底：health 单条写失败不得中断 oversea/health 的后续切换
@@ -713,7 +890,7 @@ def maybe_switch(st, res, live):
                                 changes.append("%s(%s): %s → %s" % (
                                     rr, line, ",".join(sorted(cur)) or "无", ",".join(VERCEL_IPS)))
                         except Exception as e:
-                            errors.append("%s(%s): %s" % (rr, line, e))
+                            target_errors.append("%s(%s): %s" % (rr, line, e))
             else:
                 cur = ips_of("starkeeper", "default")
                 if set_cname("starkeeper", "default", PAGES_HOST):
@@ -722,42 +899,62 @@ def maybe_switch(st, res, live):
                 else:
                     changes.append("starkeeper(default) 已是备站")
         except Exception as e:
-            errors.append("%s: %s" % (t, e))
+            target_errors.append("%s: %s" % (t, e))
+            if t == "starkeeper":
+                _guard_bare_line(st, "starkeeper")
+        errors.extend(target_errors)
+        rec = stats.setdefault(t, {"mode": None, "fails": 0, "streak": 0})
+        if target_errors:
+            log("SWITCH-PARTIAL %s: %s" % (t, "; ".join(target_errors)))
+        else:
+            switched.append(t)
+            rec["fails"] = 0
+            rec["streak"] = 0
 
     st["last_switch_epoch"] = now
     st["last_switch_dir"] = "backup"
+    _mirror_stats(st)
     if errors:
         log("SWITCH-FAIL %s" % "; ".join(errors))
         notify_dedup(st, "switch:" + "|".join(sorted(errors)),
                      "服务器故障: 容灾切换失败（可能半切）",
                      "目标: %s\n错误:\n  - %s\n已完成:\n  - %s\n请人工核对解析。"
                      % (",".join(targets), "\n  - ".join(errors), "\n  - ".join(changes) or "无"))
-        return False
+        return bool(switched)
 
     st.pop("last_alert", None)
-    st["fails"] = 0
-    st["streak"] = 0
+    st.pop("alert_epochs", None)   # 成功动作后允许下一次失败立即告警
     log("SWITCH-OK %s" % "; ".join(changes))
     notify("主站宕机: 已切换到备站",
-           "ECS 机房节点执行切换（连续 %d 次完整探测不健康）。\n"
+           "ECS 机房节点执行切换（%s 各自连续 %d 次完整探测不健康）。\n"
            "改动: %s\n快照: _dr-snap（dir=backup, who=ecs）\n"
            "恢复条件: 主站路径连续 3 次健康 + 驻留 ≥30 分钟。"
-           % (FAILS_TO_SWITCH, "; ".join(changes)))
+           % (",".join(targets), FAILS_TO_SWITCH, "; ".join(changes)))
     return True
 
 
 def maybe_restore(st, res, live):
-    if res["mode"] not in ("backup", "mixed"):
-        return False
-    if int(st.get("streak", 0)) < STREAK_TO_RESTORE:
+    """恢复判定：按目标独立评估（目标自身 backup/mixed + 自身 streak 达标 + 闸门通过）。"""
+    stats = st.get("target_stats") or {}
+    targets = [t for t, m in res.get("target_modes", {}).items()
+               if m in ("backup", "mixed")
+               and int((stats.get(t) or {}).get("streak", 0)) >= STREAK_TO_RESTORE]
+    if not targets:
         return False
     if res["net"] != "ok":
         log("RESTORE-SKIP 自身网络异常")
         return False
-    for peer in ("_dr-pi", "_dr-gh"):
-        v = peer_verdict(peer)
-        if v == "unhealthy":
-            log("RESTORE-SKIP peer(%s)=unhealthy" % peer)
+    blocked = {}
+    for t in list(targets):
+        for name in ("_dr-pi", "_dr-gh"):
+            v = peer_verdict_target(name, t)
+            if v == "unhealthy":
+                blocked[t] = "peer(%s)=unhealthy" % name
+                break
+    if blocked:
+        log("RESTORE-SKIP peer 阻断: %s" % blocked)
+        targets = [t for t in targets if t not in blocked]
+        if not targets:
             return False
 
     snap = res.get("snap") or {}
@@ -766,59 +963,61 @@ def maybe_restore(st, res, live):
     if dwell is not None and dwell < MIN_DWELL:
         log("RESTORE-SKIP 最小驻留未到（%.0fs < %ds）" % (dwell, MIN_DWELL))
         return False
-    if not valid_ips(snap.get("www")):
-        log("RESTORE-SKIP 快照无有效 www IP，拒绝猜测")
-        return False
 
-    targets = [t for t, m in res["target_modes"].items() if m in ("backup", "mixed")]
-    if not targets:
-        # 例：www=primary + starkeeper=empty → aggregate=mixed，但没有可恢复目标。
-        # 旧实现会走完空循环，写快照并推「已恢复主站（无变更）」，掩盖真实状态。
-        log("RESTORE-SKIP 无可恢复目标（www=%s starkeeper=%s, aggregate=%s）" % (
-            res["target_modes"].get("www"), res["target_modes"].get("starkeeper"),
-            res["mode"]))
-        return False
-    log("RESTORE 计划恢复: %s（连续 %d 次健康，驻留=%s）" % (
-        ",".join(targets), st["streak"], ("%.0fs" % dwell) if dwell else "无"))
+    log("RESTORE 计划恢复: %s（各自连续 %s 次健康，驻留=%s）" % (
+        ",".join(targets),
+        ",".join("%s=%d" % (t, int((stats.get(t) or {}).get("streak", 0))) for t in targets),
+        ("%.0fs" % dwell) if dwell else "无"))
     if not live:
         log("DRY 将恢复 %s；快照=%s" % (targets, snap))
         return False
 
     changes, errors = [], []
     for t in targets:
+        target_errors = []
         try:
             if t == "www":
-                for line, key in (("default", "www"), ("oversea", "www_oversea")):
-                    try:
-                        ips = [str(x) for x in (snap.get(key) or [])]
-                        if not ips:
-                            errors.append("%s(%s) 快照无 IP（切换时未采集到恢复目标）" % (key, line))
-                            continue
-                        ok = verify_ips(ips, HOST_WWW)
-                        if not ok:
-                            errors.append("%s(%s) 快照 IP 全部不可达: %s" % (
-                                key, line, ",".join(ips)))
-                            continue
-                        for rr in ("www", "health"):
-                            if rr == "health" and not ips_of("health", line):
+                if not valid_ips(snap.get("www")):
+                    target_errors.append("www 快照无有效 IP，拒绝猜测")
+                else:
+                    for line, key in (("default", "www"), ("oversea", "www_oversea")):
+                        try:
+                            ips = [str(x) for x in (snap.get(key) or [])]
+                            if not ips:
+                                target_errors.append("%s(%s) 快照无 IP（切换时未采集到恢复目标）" % (key, line))
                                 continue
-                            if set_a(rr, line, ok):
-                                changes.append("%s(%s) → %s" % (rr, line, ",".join(ok)))
-                    except Exception as e:
-                        errors.append("%s(%s): %s" % (key, line, e))
+                            ok = verify_ips(ips, HOST_WWW)
+                            if not ok:
+                                target_errors.append("%s(%s) 快照 IP 全部不可达: %s" % (
+                                    key, line, ",".join(ips)))
+                                continue
+                            for rr in ("www", "health"):
+                                if rr == "health" and not ips_of("health", line):
+                                    continue
+                                if set_a(rr, line, ok):
+                                    changes.append("%s(%s) → %s" % (rr, line, ",".join(ok)))
+                        except Exception as e:
+                            target_errors.append("%s(%s): %s" % (key, line, e))
             else:
                 ips = [str(x) for x in (snap.get("starkeeper") or [])]
-                if not ips:
-                    errors.append("starkeeper 快照无 IP（切换时未采集到恢复目标）")
-                    continue
-                ok = verify_ips(ips, HOST_STAR)
-                if not ok:
-                    errors.append("starkeeper 快照 IP 全部不可达: %s" % ",".join(ips))
-                    continue
-                if set_a_from_cname("starkeeper", "default", ok):
-                    changes.append("starkeeper(default) → A %s" % ",".join(ok))
+                if not valid_ips(ips):
+                    target_errors.append("starkeeper 快照无 IP（切换时未采集到恢复目标）")
+                else:
+                    ok = verify_ips(ips, HOST_STAR)
+                    if not ok:
+                        target_errors.append("starkeeper 快照 IP 全部不可达: %s" % ",".join(ips))
+                    elif set_a_from_cname("starkeeper", "default", ok):
+                        changes.append("starkeeper(default) → A %s" % ",".join(ok))
         except Exception as e:
-            errors.append("%s: %s" % (t, e))
+            target_errors.append("%s: %s" % (t, e))
+            if t == "starkeeper":
+                _guard_bare_line(st, "starkeeper")
+        errors.extend(target_errors)
+        rec = stats.setdefault(t, {"mode": None, "fails": 0, "streak": 0})
+        if target_errors:
+            log("RESTORE-PARTIAL %s: %s" % (t, "; ".join(target_errors)))
+        rec["streak"] = 0
+        rec["fails"] = 0
 
     if errors and not changes:
         log("RESTORE-FAIL %s" % "; ".join(errors))
@@ -826,21 +1025,28 @@ def maybe_restore(st, res, live):
                      "服务器故障: 容灾恢复失败",
                      "目标: %s\n错误:\n  - %s" % (",".join(targets), "\n  - ".join(errors)))
         return False
-    if errors:
-        log("RESTORE-PARTIAL %s" % "; ".join(errors))
-    if not changes:
-        log("RESTORE-NOOP 本轮无实际改动")
-        return False
 
-    st.pop("last_alert", None)
-    write_snap("restore", {})
-    st["streak"] = 0
-    st["fails"] = 0
+    if changes:
+        write_snap("restore", {})
     st["last_switch_epoch"] = time.time()
     st["last_switch_dir"] = "restore"
+    _mirror_stats(st)
+
+    if errors:
+        # 部分恢复：绝不发「已恢复主站」的成功通知，必须把失败目标写进告警
+        log("RESTORE-PARTIAL %s" % "; ".join(errors))
+        notify_dedup(st, "restore-partial:" + "|".join(sorted(errors)),
+                     "服务器故障: 容灾恢复部分完成（存在未恢复目标）",
+                     "目标: %s\n已完成:\n  - %s\n未完成/错误:\n  - %s\n请人工核对解析。"
+                     % (",".join(targets), "\n  - ".join(changes) or "无",
+                        "\n  - ".join(errors)))
+        return bool(changes)
+
+    st.pop("last_alert", None)
+    st.pop("alert_epochs", None)   # 成功动作后允许下一次失败立即告警
     log("RESTORE-OK %s" % "; ".join(changes))
     notify("主站宕机: 已恢复主站",
-           "ECS 机房节点执行恢复（连续 %d 次健康，驻留 ≥30 分钟）。\n改动: %s\n"
+           "ECS 机房节点执行恢复（各自连续 %d 次健康，驻留 ≥30 分钟）。\n改动: %s\n"
            % (STREAK_TO_RESTORE, "; ".join(changes) or "无变更"))
     return True
 
@@ -871,6 +1077,37 @@ def one_round(st, live):
     return switched or restored
 
 
+LOCK_PATH = STATE_DIR + "/ecs-dr.lock"
+_LOCK_HANDLE = None
+
+
+def acquire_instance_lock(blocking):
+    """单实例锁：daemon 与 --once --live 并发时会各自写 DNS/state.json（读-改-写无 CAS）。
+
+    非 Linux（本地测试）没有 fcntl → 直接放行。
+    """
+    global _LOCK_HANDLE
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        f = open(LOCK_PATH, "a+")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+    except OSError:
+        return False
+    try:
+        f.seek(0)
+        f.truncate()
+        f.write(str(os.getpid()))
+        f.flush()
+    except OSError:
+        pass
+    _LOCK_HANDLE = f
+    return True
+
+
 def main():
     load_env(ENV_FILE)
     args = sys.argv[1:]
@@ -878,6 +1115,9 @@ def main():
     live = ("--live" in args) if once else True
     if os.environ.get("DR_ECS_DRY") == "1":
         live = False
+    if not acquire_instance_lock(blocking=not once):
+        log("ANOTHER-INSTANCE 已有实例在运行（daemon 或 --once），本次退出")
+        sys.exit(2 if once else 0)
     st = load_state()
     os.makedirs(STATE_DIR, exist_ok=True)
 

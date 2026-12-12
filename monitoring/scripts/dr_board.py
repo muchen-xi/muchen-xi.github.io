@@ -62,6 +62,16 @@ BACKUP_SET = set(VERCEL_IPS) | set(GH_PAGES_IPS)
 class BoardError(Exception):
     """会签板 / 阿里云 API 失败。调用方只需写 stderr，绝不向上抛 traceback。"""
 
+    def __init__(self, message, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
+
+    @property
+    def retryable(self):
+        # 只重试瞬时类：网络错误（无状态码）/ 5xx / 429；4xx（参数、签名、限流封禁）
+        # 重试无解，重试只会放大 workflow 的 5 分钟窗口。
+        return self.http_status is None or self.http_status >= 500 or self.http_status == 429
+
 
 # ---------------------------------------------------------------------------
 # 阿里云 DNS API（与 resolve_primary.py 同构：GET + HMAC-SHA1，签名 base64）
@@ -82,7 +92,27 @@ def endpoint() -> str:
 
 
 def call(action: str, **extra) -> dict:
-    """调用阿里云 DNS API。缺少凭据 / 网络失败 / API 报错一律抛 BoardError。"""
+    """调用阿里云 DNS API。缺少凭据 / 网络失败 / API 报错一律抛 BoardError。
+
+    只读动作（DescribeDomainRecords）按契约 §五.5 重试 3 次（瞬时抖动不应让
+    权威推导失败 → 消费方被误判为"已切备站"）。
+    """
+    attempts = 3 if action == "DescribeDomainRecords" else 1
+    last = None
+    for i in range(attempts):
+        try:
+            return _call_once(action, extra)
+        except BoardError as e:
+            last = e
+            if e.retryable and i + 1 < attempts:
+                import time as _time
+                _time.sleep(0.5 * (i + 1))
+                continue
+            raise
+    raise last  # pragma: no cover
+
+
+def _call_once(action: str, extra: dict) -> dict:
     key_id = os.environ.get("ALI_KEY_ID", "")
     key_secret = os.environ.get("ALI_KEY_SECRET", "")
     if not key_id or not key_secret:
@@ -111,7 +141,7 @@ def call(action: str, **extra) -> dict:
             detail = e.read().decode("utf-8", "replace")[:200]
         except Exception:
             pass
-        raise BoardError("{} HTTP {} {}".format(action, e.code, detail))
+        raise BoardError("{} HTTP {} {}".format(action, e.code, detail), http_status=e.code)
     except Exception as e:  # 超时 / DNS / 连接 / JSON 解析
         raise BoardError("{} 调用失败: {}: {}".format(action, type(e).__name__, e))
     if not isinstance(data, dict):
@@ -181,16 +211,26 @@ def detect_state(values) -> str:
 
 
 def derive_www_mode(records) -> str:
-    """从 www 的 A 记录（default + oversea 两条线路）推导权威模式。"""
-    ips = []
+    """从 www 的 A 记录（default + oversea 两条线路）推导权威模式。
+
+    2026-12-12：与 ECS/Pi 对齐——任一线路缺失（只有一条有 A 记录）视为 mixed，
+    不能当 primary（否则优选流程会覆盖未完成的切换）。
+    """
+    by_line = {}
     for rec in records:
         if (rec.get("Type") or "").upper() != "A":
             continue
-        if line_of(rec) not in ("default", "oversea"):
+        line = line_of(rec)
+        if line not in ("default", "oversea"):
             continue
         value = (rec.get("Value") or "").strip()
         if value:
-            ips.append(value)
+            by_line.setdefault(line, []).append(value)
+    if not by_line:
+        return "empty"
+    if "default" not in by_line or "oversea" not in by_line:
+        return "mixed"
+    ips = [v for vals in by_line.values() for v in vals]
     return detect_state(ips)
 
 
@@ -323,6 +363,11 @@ def evaluate_peer(raw, max_age: int = DEFAULT_MAX_AGE, target=None, now=None) ->
     ts = parse_ts(obj.get("ts"))
     if ts is None:
         return "stale"  # 无法确认新鲜度的记录不可信，按过期处理
+    # 写入方可声明真实写入周期 ma（秒）；GitHub schedule 常被限流到每天数次，
+    # 固定 1200s 会让 _dr-gh 恒为 stale。与树莓派 peer_verdict 同语义，上限 12h。
+    ma = obj.get("ma")
+    if isinstance(ma, (int, float)) and not isinstance(ma, bool) and ma > 0:
+        max_age = min(max(max_age, int(ma)), 43200)
     current = now or datetime.datetime.now(datetime.timezone.utc)
     if (current - ts).total_seconds() > max_age:
         return "stale"
@@ -505,6 +550,8 @@ def cmd_selftest() -> int:
         fake("www", "A", "76.76.21.21"),
         fake("www", "A", "104.26.8.55"),
     ]) == "mixed", "mode www: 同线路内混合 → mixed")
+    check(derive_www_mode([fake("www", "A", "104.26.8.55")]) == "mixed",
+          "mode www: 只有一条线路有 A → mixed（与 ECS/Pi 对齐）")
     check(derive_www_mode([fake("www", "CNAME", "example.com")]) == "empty",
           "mode www: CNAME 不计入 A 判据 → empty")
     check(detect_state(["185.199.108.153"]) == "backup", "detect_state: GH Pages 属于备站 IP 集")
@@ -550,6 +597,22 @@ def cmd_selftest() -> int:
     check(evaluate_peer(None, now=base) == "absent", "peer: 记录不存在 → absent")
     check(evaluate_peer(json.dumps({"ts": "garbage", "verdict": "healthy"}), now=base) == "stale",
           "peer: ts 不可解析 → stale")
+    # ma（写入周期声明）与树莓派/ECS 读取端一致：扩展新鲜度上限，但不超过 12h
+    ma_board = json.dumps({"v": 1, "ts": "2026-09-11T02:00:00Z", "who": "gh",
+                           "verdict": "healthy", "ma": 86400})
+    check(evaluate_peer(ma_board, now=base) == "healthy",
+          "peer: ma=86400 时 8h 前的记录仍不算 stale")
+    check(evaluate_peer(ma_board, max_age=60, now=base) == "healthy",
+          "peer: ma 扩展生效（覆盖显式 max_age）")
+    old_ts = base - datetime.timedelta(hours=13)
+    check(evaluate_peer(json.dumps({"v": 1, "ts": old_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    "verdict": "healthy", "ma": 86400}), now=base) == "stale",
+          "peer: ma 扩展上限 12h（13h 前 → stale）")
+    bad_lines = json.dumps({"v": 1,
+                            "ts": (base - datetime.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "lines": []})
+    check(evaluate_peer(bad_lines, target="www", now=base) == "unknown",
+          "peer --target: lines 非 dict → unknown")
 
     # --- peer --target 目标语义 ---
     lines_ok = {"www.default": "200", "www.oversea": "301", "starkeeper": "404"}

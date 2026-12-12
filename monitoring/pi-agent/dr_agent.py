@@ -371,7 +371,9 @@ def load_config(path, explicit=False, state_dir=None):
         if t not in targets:
             targets.append(t)
     if not targets:
-        targets = ["www", "starkeeper"]
+        # 2026-12-12 修复：旧实现静默回退 www+starkeeper —— 操作者想收窄目标
+        # （如 DR_TARGETS=health 或笔误）却拿到最大集合，Pi 会接管未列出的目标。
+        raise ConfigError("DR_TARGETS 解析后为空（未知项/仅 health）：请显式配置 www / starkeeper")
 
     role = str(values.get("DR_ROLE", "switch_only")).strip().lower()
     if role not in ("switch_only", "full"):
@@ -1417,7 +1419,11 @@ def authoritative_www_ips(ali, line):
 
 
 def derive_www_mode(ali):
-    """返回 primary/backup/mixed/empty；API 失败返回 None（调用方视为未知）。"""
+    """返回 primary/backup/mixed/empty；API 失败返回 None（调用方视为未知）。
+
+    2026-12-12：只统计 default/oversea 两条线路，并与 ECS/dr_board 对齐——
+    任一线路缺 A 记录按 mixed 处理（不能当 primary 去切换/覆盖）。
+    """
     if ali is None:
         return None
     try:
@@ -1425,9 +1431,17 @@ def derive_www_mode(ali):
     except Exception as e:
         LOG.warning("⚠ 权威查询 www A 记录失败: %s", e)
         return None
-    values = set(r["value"] for r in recs if r["value"])
-    if not values:
+    by_line = {}
+    for r in recs:
+        line = (r.get("line") or "default")
+        if line not in ("default", "oversea") or not r.get("value"):
+            continue
+        by_line.setdefault(line, set()).add(r["value"])
+    if not by_line:
         return "empty"
+    if "default" not in by_line or "oversea" not in by_line:
+        return "mixed"
+    values = set().union(*by_line.values())
     if values <= BACKUP_SET:
         return "backup"
     if not (values & BACKUP_SET):
@@ -1619,10 +1633,11 @@ def probe_targets(ctx, res):
 
 
 def probe_main_station(ctx, res):
-    """backup/mixed 语义下额外探测快照里的主站 IP（恢复判定依据，与 GH workflow 一致）。
+    """对处于 backup/mixed 的目标额外探测快照主站 IP（恢复判定依据，与 GH workflow 一致）。
 
-    结果写 res["main_lines"]；随后 apply_lines_semantics() 会把它换成 res["lines"]
-    （契约 2.1：backup/mixed 下 lines 也必须是主站路径），当前入口码挪去 live。
+    2026-12-12 修复：旧实现对**所有**目标追加主站探测——一个当前 primary 且健康的
+    目标只要另一目标处于 backup，就会被无关的快照 000 拖成 unhealthy（误切主站）
+    或永久否决恢复。现在只探该目标自身处于 backup/mixed 的线路。
     """
     if ctx.ali is None:
         return
@@ -1630,10 +1645,12 @@ def probe_main_station(ctx, res):
     if not snap_has_ips(snap):
         return
     plan = []
-    if "www" in ctx.cfg["targets"]:
+    if "www" in ctx.cfg["targets"] and \
+            (res["targets"].get("www") or {}).get("mode") in ("backup", "mixed"):
         plan.append(("www.default", snap.get("www"), HOST_WWW))
         plan.append(("www.oversea", snap.get("www_oversea"), HOST_WWW))
-    if "starkeeper" in ctx.cfg["targets"]:
+    if "starkeeper" in ctx.cfg["targets"] and \
+            (res["targets"].get("starkeeper") or {}).get("mode") in ("backup", "mixed"):
         plan.append(("starkeeper", snap.get("starkeeper"), HOST_STAR))
     for key, ips, host in plan:
         if not isinstance(ips, list) or not ips:
@@ -1753,21 +1770,34 @@ def probe_full(ctx):
     # 契约 2.1：backup/mixed 下 lines 换成主站路径码，当前入口码挪去 live（仅展示）
     apply_lines_semantics(res, cfg["targets"])
 
-    # ── 统一判定 ──
-    bad_serving = [k for k, v in res["lines"].items() if not ok_code(v)]
-    main_vals = [v for v in res["main_lines"].values()]
-    main_ok = all(ok_code(v) for v in main_vals) if main_vals else None
+    # ── 按目标统一判定（2026-12-12：切换/恢复不再被聚合 verdict 跨目标污染）──
+    target_verdicts = {}
+    frozen = res["net"] == "broken" or bool(res.get("api_error"))
+    for t in cfg["targets"]:
+        info = res["targets"].get(t) or {}
+        mode = info.get("mode")
+        keys = ("www.default", "www.oversea") if t == "www" else ("starkeeper",)
+        vals = [res["lines"][k] for k in keys if k in res["lines"]]
+        if frozen or not info.get("fresh"):
+            tv = "unknown"
+        elif mode == "empty":
+            tv = "unhealthy"
+        elif not vals:
+            tv = "unknown"
+        elif any(not ok_code(v) for v in vals):
+            tv = "unhealthy"
+        else:
+            tv = "healthy"
+        if t == "www" and res.get("hijack_unhealthy"):
+            tv = "unhealthy"
+        target_verdicts[t] = tv
+    res["target_verdicts"] = target_verdicts
 
     if res["net"] == "broken":
-        res["verdict"] = "unknown"
         res["detail"].append("自身网络异常 → verdict=unknown，绝不切换")
     elif res.get("api_error"):
-        # 权威视角不完整（查询失败）→ 按未知处理：不切换、不恢复、冻结计数。
-        # 否则 API 抖动会被当成"线路不健康"，连续 3 次就会误切（2026-09-24 修复）。
-        res["verdict"] = "unknown"
         res["detail"].append("权威查询失败 → 视角不完整，本轮 unknown（不切换、不计数）")
     elif not res["lines"]:
-        res["verdict"] = "unknown"
         backup_semantics = [t for t in cfg["targets"]
                             if (res["targets"].get(t) or {}).get("mode") in ("backup", "mixed")]
         if backup_semantics:
@@ -1775,20 +1805,16 @@ def probe_full(ctx):
                                  % ",".join(backup_semantics))
         else:
             res["detail"].append("无凭据（降级视角）" if ctx.ali is None else "权威解析失败（API 异常）")
-    elif not fresh_modes:
+
+    tvals = list(target_verdicts.values())
+    if any(v == "unhealthy" for v in tvals):
+        bad = sorted(t for t, v in target_verdicts.items() if v == "unhealthy")
+        res["verdict"] = "unhealthy"
+        res["detail"].append("不健康目标: %s" % ",".join(bad))
+    elif any(v == "unknown" for v in tvals):
+        unk = sorted(t for t, v in target_verdicts.items() if v == "unknown")
         res["verdict"] = "unknown"
-        res["detail"].append("无凭据：降级视角不作为切换依据" if ctx.ali is None
-                             else "权威状态推导失败（API 异常）")
-    elif bad_serving:
-        res["verdict"] = "unhealthy"
-        res["detail"].append("不健康线路: %s" % ",".join(sorted(bad_serving)))
-    elif res.get("hijack_unhealthy"):
-        res["verdict"] = "unhealthy"
-        res["detail"].append("递归解析结果不可达（劫持/污染影响真实用户路径）→ 计入不健康")
-    elif main_ok is False:
-        # 处于 backup 语义且主站仍不可达 → 恢复条件不成立，保持不健康计数
-        res["verdict"] = "unhealthy"
-        res["detail"].append("备站服务中但主站 IP 仍不可达（未到恢复时机）")
+        res["detail"].append("未知目标: %s" % ",".join(unk))
     else:
         res["verdict"] = "healthy"
 
@@ -1956,10 +1982,35 @@ def starkeeper_to_backup(ctx):
             raise RuntimeError("starkeeper 切换失败（原记录未动）")
         # 冲突类（常见：同名 A 记录占用）→ 退化为先删 A 再立即补 add
         LOG.warning("⚠ starkeeper CNAME 与现有记录冲突（%s）→ 先删 A 再立即补 add", e)
+        a_values = [r["value"] for r in a_recs]
         _delete_records_best_effort(ctx, a_recs, "starkeeper A")
         try:
             ali.add("starkeeper", "CNAME", PAGES_HOST, "default", RECORD_TTL)
         except Exception as e2:
+            # 二次补建失败：把已删除的 A 写回 —— 线路绝不能留下零记录
+            try:
+                current_vals = set(r["value"] for r in ali.records("starkeeper", "A", "default"))
+            except Exception:
+                current_vals = set()
+            for ip in a_values:
+                if ip in current_vals:
+                    continue
+                try:
+                    ali.add("starkeeper", "A", ip, "default", RECORD_TTL)
+                except Exception as e3:
+                    LOG.error("❌ 回滚 starkeeper A %s 失败: %s", ip, e3)
+            try:
+                remaining = ali.records("starkeeper")
+            except Exception:
+                remaining = None
+            if remaining:
+                LOG.error("❌ starkeeper 切换失败（二次补建 %s），已回滚 A 记录", e2)
+                ctx.alerts.send("starkeeper_switch_fail",
+                                "[DR] ❌ starkeeper 切换失败（已回滚 A 记录，线路可用）",
+                                "冲突退化后二次 add CNAME 失败: %s\n"
+                                "已把原 A 记录写回，starkeeper 仍是可用主站线路；"
+                                "请检查 API 限流/权限后重试。" % e2)
+                raise RuntimeError("starkeeper 切换失败（已回滚 A 记录）")
             LOG.error("❌ starkeeper default 处于无记录状态，需人工介入: %s", e2)
             ctx.alerts.send("starkeeper_bare",
                             "[DR] ❌ starkeeper default 无记录，需人工介入",
@@ -2005,20 +2056,37 @@ def starkeeper_to_restore(ctx, ips):
         _converge_starkeeper_a(ctx, ips, [])
         return True
     except Exception as e:
-        # 回滚 CNAME，保证 starkeeper 不会变成零记录裸域
+        # 回滚 CNAME；若已写入部分 A，CNAME 会被 DomainRecordConflict 拒绝 ——
+        # 此时保留部分 A（线路仍可用），绝不能为了回滚 CNAME 先把可用记录删掉，
+        # 也不能把「部分 A 在位」误报成「可能裸域」。
         rolled = False
         for value in c_values:
             try:
                 ali.add("starkeeper", "CNAME", value, "default", RECORD_TTL)
                 rolled = True
+                break
             except Exception as e2:
                 LOG.error("❌ starkeeper CNAME 回滚失败: %s", e2)
+        if rolled:
+            ctx.alerts.send("starkeeper_restore_fail",
+                            "[DR] ❌ starkeeper 恢复失败（已回滚 CNAME，保持备站线路可用）",
+                            "写回 A 记录失败: %s\nCNAME 回滚: 成功" % e)
+            raise RuntimeError("starkeeper 恢复失败（已回滚 CNAME）")
+        try:
+            remaining = ali.records("starkeeper")
+        except Exception:
+            remaining = None
+        if remaining:
+            ctx.alerts.send("starkeeper_restore_fail",
+                            "[DR] ❌ starkeeper 恢复失败（部分 A 在位，线路非裸域）",
+                            "写回 A 记录失败: %s\nCNAME 回滚被拒（部分 A 已写入），"
+                            "当前线路仍有 %d 条记录，解析可用；下一轮会继续收敛。"
+                            % (e, len(remaining)))
+            raise RuntimeError("starkeeper 恢复失败（部分 A 在位，非裸域）")
         ctx.alerts.send("starkeeper_restore_fail",
-                        "[DR] ❌ starkeeper 恢复失败（已回滚 CNAME，保持备站线路可用）"
-                        if rolled else "[DR] ❌ starkeeper 恢复失败且回滚失败，可能裸域！",
-                        "写回 A 记录失败: %s\nCNAME 回滚: %s"
-                        % (e, "成功" if rolled else "失败，请立即人工介入"))
-        raise RuntimeError("starkeeper 恢复失败（%s）" % ("已回滚 CNAME" if rolled else "可能裸域"))
+                        "[DR] ❌ starkeeper 恢复失败且回滚失败，可能裸域！",
+                        "写回 A 记录失败: %s\nCNAME 回滚: 失败，请立即人工介入" % e)
+        raise RuntimeError("starkeeper 恢复失败（可能裸域）")
 
 
 def _converge_starkeeper_a(ctx, ips, a_recs):
@@ -2083,20 +2151,23 @@ def write_snap(ctx, direction, fallback_arrays):
         LOG.info("⚠ [DRY RUN] 将写快照 dir=%s 回退数组=%s", direction, json.dumps(fallback_arrays, ensure_ascii=False))
         return False
     old = read_snap(ctx.ali)
-    if fallback_arrays:
-        arrays = dict(fallback_arrays)
-        LOG.info("💾 快照使用 last_good_ips（最后一次健康时的主站 IP）: %s",
+    # 2026-12-12 修复：逐键合并（本机 last_good 优先，缺失键沿用旧快照有效数组）。
+    # 旧实现只要 fallback_arrays 非空就整体替换，部分键更新时会丢掉旧快照里的
+    # starkeeper/www_oversea 恢复目标，恢复时无目标可用。
+    arrays = {}
+    from_old = False
+    for key in ("www", "www_oversea", "starkeeper"):
+        val = (fallback_arrays or {}).get(key)
+        if isinstance(val, list) and val:
+            arrays[key] = [str(x) for x in val]
+        elif isinstance((old or {}).get(key), list) and old.get(key):
+            arrays[key] = [str(x) for x in old[key]]
+            from_old = True
+    if arrays:
+        LOG.info("💾 快照数组（last_good_ips 优先%s）: %s",
+                 "，缺失键已存在有效快照 — 保留其 IP 数组" if from_old else "",
                  json.dumps(arrays, ensure_ascii=False))
-    elif snap_has_ips(old):
-        # 已存在有效快照 → 保留其 IP 数组（防把被攻击/黑洞的当前记录当恢复目标）
-        arrays = {}
-        for key in ("www", "www_oversea", "starkeeper"):
-            val = old.get(key)
-            if isinstance(val, list) and val:
-                arrays[key] = [str(x) for x in val]
-        LOG.info("💾 已存在有效快照 — 保留其 IP 数组（只更新 ts/who/dir）")
     else:
-        arrays = {}
         LOG.warning("⚠ 无 last_good_ips 且无有效旧快照 — 只写 ts/who/dir，不写 IP 数组（绝不把当前记录当恢复目标）")
     payload = {"v": 1, "ts": utc_now_str(), "who": "pi", "dir": direction}
     payload.update(arrays)
@@ -2217,6 +2288,12 @@ def execute_backup(ctx, res, planned):
 
     state["fails"] = 0
     state["streak"] = 0
+    stats = state.setdefault("target_stats", {})
+    for target in planned:
+        rec = stats.get(target)
+        if isinstance(rec, dict):
+            rec["fails"] = 0
+            rec["streak"] = 0
     # 缓存换成备站入口，轻探立刻盯新路径（starkeeper 切的是 CNAME，无 IP 可轻探）
     cache = state.setdefault("tcp_cache", {})
     if "www" in planned:
@@ -2230,7 +2307,8 @@ def execute_backup(ctx, res, planned):
     return True
 
 
-def _restore_body(ctx, planned, changes, peer, dwell, snap):
+def _restore_body(ctx, planned, changes, peer, dwell, snap, errors=None):
+    err_txt = ("\n未完成/错误:\n  - %s" % "\n  - ".join(errors)) if errors else ""
     return (
         "树莓派观察者已执行恢复（DR_ROLE=full）。\n\n"
         "时间: %s (UTC)\n"
@@ -2238,26 +2316,33 @@ def _restore_body(ctx, planned, changes, peer, dwell, snap):
         "peer(_dr-gh): %s（对方 unhealthy 会阻断恢复；stale/absent 视为失联降级放行）\n"
         "最小驻留: %s\n"
         "快照 ts: %s\n"
-        "改了什么:\n  - %s\n\n"
+        "改了什么:\n  - %s%s\n\n"
         "如需再次人工切换: python3 monitoring/scripts/failover-dns.py backup\n"
     ) % (
         utc_now_str(), ",".join(planned), peer,
         ("%.0fs" % dwell) if dwell is not None else "无快照（视为满足）",
         (snap or {}).get("ts", "无"),
         "\n  - ".join(changes) if changes else "（无）",
+        err_txt,
     )
 
 
 def maybe_restore(ctx, res):
-    """恢复判定：阶段一只记录 + 告警；DR_ROLE=full 才执行（含 peer 闸门 + 驻留 + 逐 IP 校验）。"""
+    """恢复判定：按目标独立评估（目标自身 backup/mixed + 自身 streak 达标）。
+
+    阶段一只记录 + 告警；DR_ROLE=full 才执行（含 peer 闸门 + 驻留 + 逐 IP 校验）。
+    """
     cfg = ctx.cfg
     state = ctx.state.data
-    if int(state.get("streak", 0)) < cfg["streak_to_restore"]:
-        return
+    tv = res.get("target_verdicts") or {}
     candidates = [t for t in cfg["targets"]
-                  if (res["targets"].get(t) or {}).get("mode") in ("backup", "mixed")]
+                  if (res["targets"].get(t) or {}).get("mode") in ("backup", "mixed")
+                  and (tv.get(t) == "healthy" if tv else True)
+                  and target_counter(state, t, "streak") >= cfg["streak_to_restore"]]
     if not candidates:
         return
+    streaks_txt = ",".join("%s=%d" % (t, target_counter(state, t, "streak"))
+                           for t in candidates)
 
     snap = res.get("snap")
     peer = res.get("peer") or peer_verdict(read_board(ctx.ali, BOARD_GH), cfg["peer_max_age_seconds"])
@@ -2283,9 +2368,9 @@ def maybe_restore(ctx, res):
                     ("%.0fs" % dwell) if dwell is not None else "无",
                     ",".join(gates) or "无")
         ctx.alerts.send("restore_gated", "[DR] ⚠ 恢复条件满足，但阶段一不执行恢复",
-                        "目标: %s\n连续健康 %d 次\npeer(_dr-gh): %s\n最小驻留: %s\n"
+                        "目标: %s\n连续健康: %s\npeer(_dr-gh): %s\n最小驻留: %s\n"
                         "未满足闸门: %s\n\n阶段一（DR_ROLE=switch_only）只切换、不恢复；如需自动恢复请切到 DR_ROLE=full。"
-                        % (",".join(candidates), int(state.get("streak", 0)), peer,
+                        % (",".join(candidates), streaks_txt, peer,
                            ("%.0fs" % dwell) if dwell is not None else "无快照（视为满足）",
                            ",".join(gates) or "无"))
         return
@@ -2302,9 +2387,9 @@ def maybe_restore(ctx, res):
         # DR_SWITCH_ENABLED=0：恢复路径同样只闸 DNS 写（阶段一本就不恢复，行为不变）
         LOG.warning("⚠ 本应恢复主站（%s），但 DR_SWITCH_ENABLED=0：仅告警，不写 DNS", ",".join(candidates))
         ctx.alerts.send("restore_disabled", "[DR] ⚠ 本应恢复到主站，但 DR_SWITCH_ENABLED=0（仅告警）",
-                        "目标: %s\n连续健康 %d 次，闸门均通过，但 DR_SWITCH_ENABLED=0：不执行 DNS 写入。\n"
+                        "目标: %s\n连续健康: %s，闸门均通过，但 DR_SWITCH_ENABLED=0：不执行 DNS 写入。\n"
                         "如需自动恢复请设置 DR_SWITCH_ENABLED=1 并重启服务。"
-                        % (",".join(candidates), int(state.get("streak", 0))))
+                        % (",".join(candidates), streaks_txt))
         return
 
     if not snap_has_ips(snap):
@@ -2378,6 +2463,11 @@ def maybe_restore(ctx, res):
     except Exception as e:
         LOG.warning("⚠ 恢复后快照写入异常（不阻断）: %s", e)
 
+    stats = state.setdefault("target_stats", {})
+    for target in candidates:
+        rec = stats.setdefault(target, {"mode": None, "fails": 0, "streak": 0})
+        rec["streak"] = 0
+        rec["fails"] = 0
     state["streak"] = 0
     state["last_switch_ts"] = utc_now_str()
     state["last_switch_epoch"] = time.time()
@@ -2392,32 +2482,106 @@ def maybe_restore(ctx, res):
             cache["www.oversea"] = ova_ips[0]
     if "starkeeper" in candidates and snap.get("starkeeper"):
         cache["starkeeper"] = str(snap["starkeeper"][0])
+    if errors:
+        # 部分恢复：绝不发「✅ 已恢复到主站」的成功邮件；失败目标必须进正文
+        LOG.warning("⚠ 恢复部分完成: %s", "; ".join(errors))
+        ctx.alerts.send("restore_partial", "[DR] ⚠ 恢复部分完成（存在未恢复目标）",
+                        _restore_body(ctx, candidates, changes, peer, dwell, snap, errors))
+        return
     LOG.warning("✅ 恢复完成: %s", "; ".join(changes) if changes else "无变更")
-    ctx.alerts.send("restore_ok", "[DR] ✅ 已恢复到主站", _restore_body(ctx, candidates, changes, peer, dwell, snap))
+    ctx.alerts.send("restore_ok", "[DR] ✅ 已恢复到主站",
+                    _restore_body(ctx, candidates, changes, peer, dwell, snap))
+
+
+def target_counter(state, target, kind):
+    """读取某目标的计数；旧状态/直调测试没有 target_stats 时回退到全局键。"""
+    stats = state.get("target_stats") or {}
+    rec = stats.get(target)
+    if isinstance(rec, dict) and kind in rec:
+        try:
+            return int(rec.get(kind) or 0)
+        except (TypeError, ValueError):
+            return 0
+    try:
+        return int(state.get(kind) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def update_target_stats(state, target_modes, target_verdicts):
+    """按目标维护 fails/streak；目标自身权威状态迁移时归零（2026-12-12）。
+
+    首次创建某目标的计数时，从旧版全局 fails/streak 迁移（仅当旧 last_mode 与
+    当前 mode 一致）——升级/进程重启后不会把已累计的连续失败或连续健康丢弃。
+    """
+    stats = state.setdefault("target_stats", {})
+    legacy_mode = state.get("last_mode")
+    try:
+        legacy_fails = int(state.get("fails") or 0)
+        legacy_streak = int(state.get("streak") or 0)
+    except (TypeError, ValueError):
+        legacy_fails = legacy_streak = 0
+    for target, mode in target_modes.items():
+        if target not in stats:
+            same = legacy_mode == mode
+            stats[target] = {"mode": mode,
+                             "fails": legacy_fails if same else 0,
+                             "streak": legacy_streak if same else 0}
+        rec = stats[target]
+        if rec.get("mode") != mode:
+            if rec.get("fails") or rec.get("streak"):
+                LOG.warning("⚠ %s 权威状态迁移 %s → %s：fails/streak 归零",
+                            target, rec.get("mode"), mode)
+            rec["mode"] = mode
+            rec["fails"] = 0
+            rec["streak"] = 0
+        verdict = target_verdicts.get(target, "unknown")
+        if verdict == "healthy":
+            rec["streak"] = int(rec.get("streak", 0)) + 1
+            rec["fails"] = 0
+        elif verdict == "unhealthy":
+            rec["fails"] = int(rec.get("fails", 0)) + 1
+            rec["streak"] = 0
+        # unknown：冻结计数
 
 
 def maybe_switch(ctx, res):
-    """切换判定：**仅 primary 语义**评估——连续不健康 + 自身网络正常。
+    """切换判定：按目标独立评估（目标自身 primary + 自身 fails 达标 + 网络正常）。
 
-    backup/mixed/empty 语义下直接返回：主站不健康正是切换后的预期状态，旧实现仍每轮
-    评估、把"幂等保护拒绝"当异常发告警（2026-09-12 演练缺陷 5）。此路径不消耗/改动
-    任何状态（fails/streak 保留给展示与恢复判定）。
-    仍保留执行层的幂等保护：primary 聚合态下个别目标推导为 backup/unknown 时拒绝覆盖。
+    2026-12-12 修复：旧实现用全局 fails/verdict——一个目标处于 backup/empty 时，
+    主站路径的 000 属于"预期不可达"却计入 fails，会误切健康目标；而恢复期间
+    backup 目标的预期 000 又会把 fails 抬高。现在每个目标只看自己的计数。
     """
     cfg = ctx.cfg
     state = ctx.state.data
-    # 2026-11-28 修复：按目标判定，而不是聚合 mode。
-    # 聚合会把 www=primary + starkeeper=backup/empty 汇总成 mixed，导致 www 即使
-    # 权威记录指向黑洞也永远不切换（双目标生产默认）；而部分切换后的 mixed 也永远补不完整。
-    fresh_modes = {t: ((res.get("targets") or {}).get(t) or {}).get("mode")
-                   for t in cfg["targets"]}
-    if not any(m == "primary" for m in fresh_modes.values()):
-        # 所有目标都已在备站/异常态：主站不健康是切换后的预期状态，静默返回（缺陷 5）
-        return
-    if int(state.get("fails", 0)) < cfg["fails_to_switch"]:
-        return
     now = time.time()
     last_switch = float(state.get("last_switch_epoch") or 0)
+    planned = []
+    refused = []
+    for target in cfg["targets"]:
+        info = res["targets"].get(target) or {}
+        mode = info.get("mode")
+        if target_counter(state, target, "fails") < cfg["fails_to_switch"]:
+            continue
+        if mode in ("backup", "mixed", "empty"):
+            # 契约 §四/缺陷 5：备站语义下主站不健康是预期状态，不评估切换、不告警
+            continue
+        if not info.get("fresh") or mode in (None, "unknown"):
+            refused.append("%s（权威状态未知）" % target)
+            continue
+        planned.append(target)
+
+    if not planned:
+        if refused:
+            LOG.warning("⚠ 以下目标不切换: %s", "; ".join(refused))
+            ctx.alerts.send("switch_refused", "[DR] ⚠ 切换条件满足但被幂等保护拒绝",
+                            "被拒绝目标:\n  - %s\n\n"
+                            "推导状态非 primary（backup/mixed/empty）时不覆盖 DNS、不写快照。\n"
+                            "请人工核对解析状态。" % "\n  - ".join(refused))
+        # 所有目标都未达阈值或已处于备站：静默返回（主站不健康是切换后的预期状态）
+        return
+    if refused:
+        LOG.warning("⚠ 以下目标不切换: %s", "; ".join(refused))
     if last_switch and (now - last_switch) < 300:
         LOG.info("🔁 距上次切换不足 300s，本轮跳过切换尝试（防抖）")
         return
@@ -2425,37 +2589,14 @@ def maybe_switch(ctx, res):
         LOG.warning("⚠ 自身网络异常（net=%s），拒绝切换", res.get("net"))
         return
 
-    planned = []
-    refused = []
-    for target in cfg["targets"]:
-        info = res["targets"].get(target) or {}
-        mode = info.get("mode")
-        if not info.get("fresh") or mode in (None, "unknown"):
-            refused.append("%s（权威状态未知）" % target)
-            continue
-        if mode == "primary":
-            planned.append(target)
-        else:
-            refused.append("%s（状态 %s，拒绝覆盖 — 幂等保护）" % (target, mode))
-
-    if refused:
-        LOG.warning("⚠ 以下目标不切换: %s", "; ".join(refused))
-    if not planned:
-        ctx.alerts.send("switch_refused", "[DR] ⚠ 切换条件满足但被幂等保护拒绝",
-                        "触发: 连续 %d 次完整探测不健康\n被拒绝目标:\n  - %s\n\n"
-                        "推导状态非 primary（backup/mixed/empty）时不覆盖 DNS、不写快照。\n"
-                        "请人工核对解析状态。"
-                        % (int(state.get("fails", 0)), "\n  - ".join(refused)))
-        return
-
     if not cfg.get("switch_enabled", True):
         # DR_SWITCH_ENABLED=0：零 DNS 风险验证档 —— 只闸住 DNS 写，其余照常
         LOG.warning("⚠ 本应切换到备站（%s），但 DR_SWITCH_ENABLED=0：仅告警，不写 DNS", ",".join(planned))
         ctx.alerts.send("switch_disabled", "[DR] ⚠ 本应切换到备站，但 DR_SWITCH_ENABLED=0（仅告警）",
-                        "完整探测连续 %d 次不健康，权威状态满足切换条件，目标: %s\n"
+                        "目标: %s 各自连续不健康达到阈值，权威状态满足切换条件。\n"
                         "但 DR_SWITCH_ENABLED=0：不执行任何 DNS 写入、不写快照（零风险验证档）。\n"
                         "如需实际切换请设置 DR_SWITCH_ENABLED=1 并重启服务。"
-                        % (int(state.get("fails", 0)), ",".join(planned)))
+                        % ",".join(planned))
         return
 
     execute_backup(ctx, res, planned)
@@ -2611,12 +2752,18 @@ def run_tick(ctx):
         res = probe_full(ctx)
         api_delta = dict((k, int(ctx.ali.stats[k]) - int(api_before.get(k, 0)))
                          for k in api_before)
+        # 按目标计数（决策依据）；旧全局 fails/streak 仅保留展示/兼容
+        fresh_modes = {t: info["mode"] for t, info in (res["targets"] or {}).items()
+                       if info.get("fresh")}
+        update_target_stats(state, fresh_modes, res.get("target_verdicts") or {})
         bump_stat(ctx, "full")
         state["last_full_probe_epoch"] = now
         state["last_probe"] = utc_now_str()
         state["last_verdict"] = res["verdict"]
         state["last_net"] = res["net"]
-        state["last_lines"] = res["lines"]
+        # 自身网络异常时不得把 000 写进会签板：否则 peer --target 读到 000
+        # 会把"观察者失明"当成"主站路径不健康"，恢复闸门被自己堵死。
+        state["last_lines"] = {} if res["net"] == "broken" else res["lines"]
         state["last_live"] = res.get("live") or {}
         state["last_main_lines"] = res["main_lines"]
         state["last_detail"] = (res["detail"] or [])[:6]
@@ -2736,7 +2883,9 @@ def run_tick(ctx):
                 maybe_switch(ctx, res)
             except Exception:
                 LOG.exception("❌ 切换流程异常（已兜底）")
-        elif res["verdict"] == "healthy":
+        elif any(v == "healthy" for v in (res.get("target_verdicts") or {}).values()):
+            # 2026-12-12：不再用聚合 verdict 闸住恢复——一个目标 unknown（快照缺键等）
+            # 不得永久阻断另一个已恢复健康的备站目标；maybe_restore 内部按目标判定。
             try:
                 maybe_restore(ctx, res)
             except Exception:
