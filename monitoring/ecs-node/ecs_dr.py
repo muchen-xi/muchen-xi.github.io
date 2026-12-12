@@ -742,13 +742,13 @@ def full_probe(st, live=True):
     # 也会把当前坏 IP 记入 last_good_ips，切换后又被当恢复目标写进快照（污染闭环）。
     if net == "ok":
         lg = st.setdefault("last_good_ips", {})
-        if target_verdicts.get("www") == "healthy":
+        if mw == "primary" and target_verdicts.get("www") == "healthy":
             if valid_ips(www_d) and not any(ip in BACKUP_SET for ip in www_d):
                 lg["www"] = list(www_d)[:2]
             if valid_ips(www_o) and not any(ip in BACKUP_SET for ip in www_o):
                 lg["www_oversea"] = list(www_o)[:2]
-        if target_verdicts.get("starkeeper") == "healthy" and valid_ips(star_ips) \
-                and not any(ip in BACKUP_SET for ip in star_ips):
+        if ms_ == "primary" and target_verdicts.get("starkeeper") == "healthy" \
+                and valid_ips(star_ips) and not any(ip in BACKUP_SET for ip in star_ips):
             lg["starkeeper"] = list(star_ips)[:2]
 
     # 快照无对应主站 IP：该目标恢复判定不可用，必须显式告警一次
