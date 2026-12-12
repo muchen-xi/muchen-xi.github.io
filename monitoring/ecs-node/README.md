@@ -8,6 +8,7 @@
 | 内容 | 路径 |
 |---|---|
 | 探针（站点探测 + 会签板交叉核对） | `/opt/probe/probe.py`，`probe.timer` 每 5 分钟 |
+| 容灾执行器（第三观察者：5 分钟全量探测 + 切换/恢复） | `/opt/dr/ecs_dr.py`，`ecs-dr.service` 常驻（对齐 5 分钟整点） |
 | 优选 IP 主节点 | `/opt/ipopt/ipopt_ecs.py` + `alidns_rpc.py`，`ipopt.timer` 每 3 小时（00/3/6/…:20） |
 | 配置 | `/opt/ipopt/env`（600）：`MODE=apply|publish`、`N_A=5` |
 | CloudflareST | `/opt/cfst/CloudflareST`（v2.2.5，与 GitHub 侧同版本） |

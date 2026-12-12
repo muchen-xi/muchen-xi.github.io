@@ -229,21 +229,41 @@ def _dr_board_set(record: str, value: str) -> None:
     _set_record_value(module, record, value)
 
 
-def read_dr_snap() -> dict:
-    """读取并校验 _dr-snap；不存在 / 解析失败 / 非对象一律返回 {}（视为无快照）。
+def _dr_board_get_checked(record: str):
+    """读会签板记录，返回 (value, ok)。ok=False 表示读取失败（区别于记录不存在）。"""
+    module = _load_dr_board()
+    if module is None:
+        return None, False
+    try:
+        value = _get_record_value(module, record)
+    except (Exception, SystemExit) as e:
+        print(f"⚠ 会签板读取失败 ({record}): {e}", file=sys.stderr)
+        return None, False
+    if value is None:
+        return None, True
+    text = str(value).strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    return (text or None), True
 
-    只保留契约字段并校验 IP 数组格式，防止脏数据进入恢复目标。
+
+def read_dr_snap_detailed():
+    """读取并校验 _dr-snap，返回 (snap, ok)。ok=False 表示 API 读取失败。
+
+    2026-12-13：write_dr_snap 必须区分「记录不存在」与「读取失败」——把读取失败
+    当空快照会用本次 source_ips 重建，抹掉 starkeeper 等其它目标的恢复目标。
     """
-    raw = _dr_board_get(DR_BOARD_SNAP_RECORD)
+    raw, ok = _dr_board_get_checked(DR_BOARD_SNAP_RECORD)
+    if not ok:
+        return {}, False
     if not raw:
-        return {}
+        return {}, True
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
-        return {}
+        return {}, True
     if not isinstance(data, dict):
-        return {}
-
+        return {}, True
     snap: dict = {}
     for key in ("v", "ts", "who", "dir"):
         if key in data:
@@ -251,7 +271,15 @@ def read_dr_snap() -> dict:
     for key in ("www", "www_oversea", "starkeeper"):
         if _valid_ip_list(data.get(key)):
             snap[key] = list(data[key])
-    return snap
+    return snap, True
+
+
+def read_dr_snap() -> dict:
+    """读取并校验 _dr-snap；不存在 / 解析失败 / 非对象一律返回 {}（视为无快照）。
+
+    只保留契约字段并校验 IP 数组格式，防止脏数据进入恢复目标。
+    """
+    return read_dr_snap_detailed()[0]
 
 
 def _trim_dr_snap(snap: dict) -> dict:
@@ -313,7 +341,12 @@ def write_dr_snap(direction: str, source_ips: Optional[dict] = None) -> bool:
     任何失败只打 ⚠ 并返回 False，绝不抛出、绝不阻断切换。
     """
     try:
-        existing = read_dr_snap()
+        existing, read_ok = read_dr_snap_detailed()
+        if not read_ok:
+            # 读失败 ≠ 无快照：用残缺数组重建会抹掉其它目标（如 starkeeper）的恢复目标
+            print("⚠ 读取旧 _dr-snap 失败，放弃本次写入（避免抹掉其它目标的恢复目标）",
+                  file=sys.stderr)
+            return False
         snap = {
             "v": 1,
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

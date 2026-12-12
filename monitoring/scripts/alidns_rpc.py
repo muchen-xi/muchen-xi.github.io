@@ -63,7 +63,45 @@ def load_credentials():
     return ak_id, ak_secret
 
 
+def endpoint() -> str:
+    """测试接缝：ALI_ENDPOINT 可覆盖（仅测试/离线 mock 使用）。"""
+    override = (os.environ.get("ALI_ENDPOINT") or "").strip()
+    if override:
+        return override if override.endswith("/") else override + "/"
+    return ENDPOINT
+
+
+def _transient_error(text: str) -> bool:
+    """只读调用可重试的瞬时错误：5xx/网络；Throttling 与其它 4xx 重试无解。"""
+    if "Throttling" in text:
+        return False
+    if "HTTP 5" in text:
+        return True
+    return any(m in text for m in ("timed out", "timeout", "Connection", "URLError",
+                                   "ConnectionReset", "RemoteDisconnected"))
+
+
 def call(action: str, params: dict, timeout: int = 20) -> dict:
+    """调用阿里云 DNS API。
+
+    2026-12-13：只读动作（DescribeDomainRecords）瞬时故障重试 3 次（契约 §五.5）；
+    写动作绝不重试（非幂等）。
+    """
+    attempts = 3 if action == "DescribeDomainRecords" else 1
+    last = None
+    for i in range(attempts):
+        try:
+            return _call_once(action, params, timeout)
+        except RuntimeError as e:
+            last = e
+            if i + 1 < attempts and _transient_error(str(e)):
+                time.sleep(0.5 * (i + 1))
+                continue
+            raise
+    raise last  # pragma: no cover
+
+
+def _call_once(action: str, params: dict, timeout: int = 20) -> dict:
     ak_id, ak_secret = load_credentials()
     common = {
         "Action": action,
@@ -81,7 +119,7 @@ def call(action: str, params: dict, timeout: int = 20) -> dict:
     sig = base64.b64encode(
         hmac.new((ak_secret + "&").encode(), string_to_sign.encode(), hashlib.sha1).digest()
     ).decode()
-    url = ENDPOINT + "?" + canonical + "&Signature=" + _percent_encode(sig)
+    url = endpoint() + "?" + canonical + "&Signature=" + _percent_encode(sig)
     req = urllib.request.Request(url, headers={"User-Agent": "chenxi-ipopt/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -89,6 +127,8 @@ def call(action: str, params: dict, timeout: int = 20) -> dict:
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
         raise RuntimeError("%s HTTP %d %s" % (action, e.code, body[:300]))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RuntimeError("%s 调用失败: %s: %s" % (action, type(e).__name__, e))
     # 2026-12-12：HTTP 200 也可能携带错误体（Code/Message）。调用方（ECS 切换/恢复、
     # ipopt 优选）把"返回即成功"当真会删光记录或留下零记录线路。必须显式校验。
     if isinstance(data, dict) and data.get("Code"):

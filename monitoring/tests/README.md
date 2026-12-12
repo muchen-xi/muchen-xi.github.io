@@ -28,7 +28,9 @@ python monitoring/tests/test_failover_dns.py
 |---|---|
 | `mock_alidns.py` | 假 Alidns 服务（内存 zone + 故障注入 + 调用统计），可内嵌可 CLI |
 | `test_coop_scenarios.py` | S0-S16 场景与断言（本文件是唯一入口） |
-| `test_ecs_dr_units.py` | `monitoring/ecs-node/ecs_dr.py` 离线单元回归：快照裁剪/先建后删/按目标切换/裸域告警/API 失败计数 |
+| `test_ecs_dr_units.py` | `monitoring/ecs-node/ecs_dr.py` 离线单元回归：快照裁剪/先建后删/按目标切换/\`000\` 不可达/裸域告警/API 失败计数 |
+| `test_alidns_rpc.py` | 生产 `monitoring/scripts/alidns_rpc.py` 离线回归（mock HTTP）：值保留收敛、HTTP 200+Code 抛错、只读重试/写不重试 |
+| `test_update_dns.py` | `monitoring/scripts/update-dns.py` 容灾守卫离线回归：backup/mixed/empty 均冻结、推导失败 fail-closed |
 | `test_failover_dns.py` | `monitoring/scripts/failover-dns.py` 离线测试（SDK 桩 + 内存 zone，零网络）：health 跟随语义 F1-F6 |
 | `test_starkeeper_safety.py` | `monitoring/scripts/starkeeper_dns.py` 的"零记录空窗"防护 + 响应 Code 校验 + 冲突/非冲突回退 + 分页参数（33 项，单独运行） |
 | `README.md` | 本文档 |
@@ -151,8 +153,11 @@ srv.clear_faults()
   `DR_FULL_PROBE_SECONDS`=30s），所以"立即"指"判定变化的当轮 tick 立即写"，测试用
   `间隔 < DR_BOARD_WRITE_SECONDS` 证明不是等心跳间隔到点。
 - **未覆盖**：真实阿里云 API 的签名/限流/错误码差异（failover-dns.py 用 SDK 桩模拟响应
-  形态，F1-F6 不触网）；SMTP 发信链路；systemd/install.sh；
+  形态，F1-F6 不触网；mock_alidns 的签名不重算 HMAC）；SMTP 发信链路；systemd/install.sh；
   GitHub workflow 对 `dr_board.py` 的编排（云侧规则在本套测试里是
-  `cloud_restore_allowed` 这一可执行复刻，不是真跑 workflow）；`starkeeper` 混合态
+  `cloud_restore_allowed` 这一可执行复刻，不是真跑 workflow；workflow 的 dwell/决策 shell
+  只在手动 dispatch 中验证过）；`update-dns.py` / `ipopt_ecs.py` 的 main 编排与真实写 DNS
+  （守卫逻辑已由 test_update_dns.py 覆盖）；`starkeeper_dns.cmd_check` 的"快照缺失→候选池代理"
+  分支；ECS 告警真实发送（notify 在单测中被替换）；`starkeeper` 混合态
   （mixed）后没有自动收敛重试（契约规定 mixed 保持现状，仅告警）；Pi 上 curl 缺失时的
   stdlib 探测分支；`--loop` 常驻循环本身（用 `--ticks` 覆盖了同一 run_tick 路径）。

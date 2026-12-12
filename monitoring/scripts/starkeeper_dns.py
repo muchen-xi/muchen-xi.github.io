@@ -503,8 +503,19 @@ def cmd_check() -> int:
             return 2
         main_ok = _probe_snapshot_main(snap)
         if main_ok is None:
-            print("  !! 快照无 starkeeper 主站 IP（主站路径未知，不能判定为恢复）", file=sys.stderr)
-            return 2
+            # 冷启动死锁兜底（2026-12-13）：真故障切换时旧 A IP 往往不可达，而快照
+            # 只记录"切换时实测可达"的 IP → starkeeper 数组为空 → check 恒返回 2，
+            # 云侧自动恢复永远不可用。此时用候选池可达性作为主站路径代理——
+            # restore 实际写入的就是候选池 IP，且仍受 _dr-pi 国内观察者闸门约束。
+            cands = select_candidates()
+            if cands:
+                print(f"  ⚠ 快照无 starkeeper 数组，使用候选池可达性代理: {','.join(cands)}",
+                      file=sys.stderr)
+                main_ok = True
+            else:
+                print("  !! 快照无 starkeeper IP 且候选池全部不可达（主站路径未知）",
+                      file=sys.stderr)
+                return 2
         return 0 if (ok and main_ok) else 1
     print("  !! 无 default 线路记录")
     return 1
@@ -625,6 +636,21 @@ def cmd_backup() -> int:
         if not any(r["type"] == "CNAME" for r in default_records()):
             raise ApiError("AddDomainRecord", "CNAME 写入后回读不到")
     except Exception as e:
+        # 并发窗口兜底：复查与补建之间对方（Pi/ECS）可能已建好 CNAME，
+        # 此时本方的 add 只能拿到 DomainRecordDuplicate——不能再当失败去回滚。
+        try:
+            now = default_records()
+        except Exception:
+            now = None
+        if now and any(r["type"] == "CNAME" for r in now):
+            for r in now:
+                if r["type"] == "A":
+                    try:
+                        delete_record(r["id"])
+                    except Exception:
+                        pass
+            print("  backup: CNAME 已由其它执行方建立，切换视为成功")
+            return 0
         print(f"  !! 补建 CNAME 失败: {e} — 正在回滚写回已删除的 A 记录", file=sys.stderr)
         rolled_back = True
         for ip in deleted:

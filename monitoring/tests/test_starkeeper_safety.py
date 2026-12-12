@@ -70,6 +70,13 @@ def fake_call(action, **kw):
     if action == "AddDomainRecord":
         if kw["Type"] == "TXT":
             return {}   # 会签板/快照 TXT 不参与 starkeeper 服务记录的不变量
+        if kw["Type"] == "CNAME" and fail_nonconflict[0] > 0:
+            fail_nonconflict[0] -= 1
+            raise Exception("Throttling.User: injected non-conflict failure")
+        if kw["Type"] == "CNAME" and kw["Line"] == "default" and any(
+                r["type"] == "A" and r["line"] == "default" for r in zone.values()):
+            # 真实阿里云行为：同线路已有 A 时写 CNAME 同样被拒（双向互斥）
+            raise Exception("DomainRecordConflict: default 线路已有 A 记录")
         if kw["Type"] == "A" and kw["Line"] == "default" and any(
                 r["type"] == "CNAME" and r["line"] == "default" for r in zone.values()):
             # 真实阿里云行为：default 线路存在 CNAME 时写 A 必被拒（演练缺陷 #3 的根因）
@@ -78,9 +85,6 @@ def fake_call(action, **kw):
             if a_add_ok[0] >= fail_a_after[0]:
                 raise Exception("injected: 写 A 记录失败")
             a_add_ok[0] += 1
-        if kw["Type"] == "CNAME" and fail_nonconflict[0] > 0:
-            fail_nonconflict[0] -= 1
-            raise Exception("Throttling.User: injected non-conflict failure")
         if kw["Type"] == "CNAME" and reject_cname_adds[0] > 0:
             reject_cname_adds[0] -= 1
             raise Exception("DomainRecordConflict: CNAME 与现有 A 记录冲突")
@@ -161,18 +165,13 @@ def main():
     reset([("A", "1.1.1.1", "default")])
     case("幂等：同值不改", sk.converge_a_records(["1.1.1.1"]) is False)
 
-    # ── 3. backup 直建成功（A/CNAME 可并存）→ 零空窗 ──────────────
+    # ── 3. A/CNAME 双向互斥（真实 API）：直建必冲突 → 冲突回退成功 ──────
     reset([("A", "1.1.1.1", "default"), ("A", "2.2.2.2", "default")], reject_cname=0)
     rc = sk.cmd_backup()
-    case("backup 直建：返回 0 + CNAME 就位", rc == 0 and has_cname())
-    case("backup 直建：旧 A 已清理", default_a() == [], str(default_a()))
-    case("backup 直建：全程无零记录空窗", min_default[0] >= 1, f"最少={min_default[0]}")
-
-    # ── 4. CNAME 被拒 → 退回"删 A 后补建"（成功）─────────────────
-    reset([("A", "1.1.1.1", "default"), ("A", "2.2.2.2", "default")], reject_cname=1)
-    rc = sk.cmd_backup()
-    case("backup 回退：返回 0 + CNAME 就位", rc == 0 and has_cname())
-    case("backup 回退：旧 A 已清理", default_a() == [], str(default_a()))
+    case("backup 冲突回退：返回 0 + CNAME 就位", rc == 0 and has_cname())
+    case("backup 冲突回退：旧 A 已清理", default_a() == [], str(default_a()))
+    case("backup 冲突回退：结束时线路非空", default_count() >= 1,
+         f"最少={min_default[0]}（冲突回退路径天生有一次 API 调用空窗）")
 
     # ── 5. CNAME 连续被拒 → 回滚写回 A，不留零记录 ────────────────
     reset([("A", "1.1.1.1", "default"), ("A", "2.2.2.2", "default")], reject_cname=99)

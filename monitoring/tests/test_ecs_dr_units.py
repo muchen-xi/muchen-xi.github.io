@@ -260,11 +260,15 @@ def test_bare_line_guard():
 def test_target_verdict_and_stats():
     ali = FakeAli()
     dr = load_ecs(ali)
-    check(dr._target_verdict("backup", {}, "ok") == "unknown", "目标判定：backup 无快照 IP → unknown")
-    check(dr._target_verdict("empty", {}, "ok") == "unhealthy", "目标判定：empty → unhealthy")
-    check(dr._target_verdict("primary", {"a": "000"}, "ok") == "unhealthy", "目标判定：000 → unhealthy")
-    check(dr._target_verdict("primary", {"a": "404"}, "ok") == "healthy", "目标判定：4xx → healthy")
-    check(dr._target_verdict("primary", {"a": "200"}, "broken") == "unknown",
+    check(dr._target_verdict("backup", [], "ok") == "unknown", "目标判定：backup 无快照 IP → unknown")
+    check(dr._target_verdict("empty", [], "ok") == "unhealthy", "目标判定：empty → unhealthy")
+    check(dr._target_verdict("primary", [False], "ok") == "unhealthy",
+          "目标判定：整线所有 IP 不可达 → unhealthy")
+    check(dr._target_verdict("primary", [True], "ok") == "healthy",
+          "目标判定：线路有任一 IP 可达 → healthy（单 IP 抖动不算整线故障）")
+    check(dr._target_verdict("primary", [True, False], "ok") == "unhealthy",
+          "目标判定：多线路时任一线路全挂 → unhealthy")
+    check(dr._target_verdict("primary", [True], "broken") == "unknown",
           "目标判定：自身网络异常 → unknown")
     st = {}
     dr.update_target_stats(st, {"www": "primary"}, {"www": "unhealthy"})
@@ -285,12 +289,38 @@ def test_mode_starkeeper_type_based():
     check(mode == "primary", "mode_starkeeper：A 记录即 primary（与契约/云侧一致，不看 IP 取值）")
 
 
+def test_probe_code_zero_is_unreachable():
+    """2026-12-13 回归：'000'（探测层不可达哨兵）绝不能当健康码。
+
+    int('000') == 0 < 500 —— 旧判据会把整站黑洞判成 healthy，切换永不触发，
+    恢复时还会把黑洞 IP 当"已验证"写回 DNS。
+    """
+    ali = FakeAli()
+    dr = load_ecs(ali)
+    check(dr._code_ok("000") is False, "_code_ok：000 → 不可达")
+    check(dr._code_ok("200") and dr._code_ok("404") and dr._code_ok("301"),
+          "_code_ok：2xx/3xx/4xx → 可达")
+    check(dr._code_ok("503") is False and dr._code_ok("000") is False,
+          "_code_ok：5xx/000 → 不健康")
+    orig = dr.probe_ip
+    try:
+        dr.probe_ip = lambda ip, host: (ip, "000", 5)
+        check(dr.probe_line(["1.1.1.1", "2.2.2.2"], "h")["healthy"] is False,
+              "probe_line：所有 IP 000 → 线路不健康")
+        check(dr.verify_ips(["1.1.1.1"], "h") == [], "verify_ips：000 不算已验证")
+        dr.probe_ip = lambda ip, host: (ip, "200", 5)
+        check(dr.verify_ips(["1.1.1.1"], "h") == ["1.1.1.1"], "verify_ips：200 通过")
+    finally:
+        dr.probe_ip = orig
+
+
 def main():
     # ecs_dr 模块级常量依赖 /opt 路径，仅做函数级调用，不启动服务
     for fn in (test_snap_keeps_starkeeper, test_set_cname_add_first,
                test_set_a_from_cname_rollback, test_restore_no_target,
                test_api_error_streak, test_per_target_gate, test_bare_line_guard,
-               test_target_verdict_and_stats, test_mode_starkeeper_type_based):
+               test_target_verdict_and_stats, test_mode_starkeeper_type_based,
+               test_probe_code_zero_is_unreachable):
         print("── %s" % fn.__name__)
         fn()
     print("=" * 60)

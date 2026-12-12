@@ -1243,6 +1243,29 @@ def read_snap(ali):
         return None
 
 
+def read_snap_strict(ali):
+    """读快照；API/解析失败抛异常（用于区分「记录不存在」与「读取失败」）。
+
+    2026-12-13：write_snap 用 read_snap 时无法区分二者——读取失败会被当成空快照，
+    随后用只含 ts/who/dir 的值覆盖原 TXT，抹掉 www/starkeeper 恢复目标。
+    """
+    if ali is None:
+        return None
+    recs = ali.records(BOARD_SNAP, "TXT", "default")
+    if not recs:
+        return None
+    raw = (recs[0].get("value") or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1]
+    raw = unescape_txt(raw)
+    if not raw:
+        return None
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("_dr-snap 不是 JSON 对象")
+    return data
+
+
 def snap_has_ips(snap):
     if not isinstance(snap, dict):
         return False
@@ -1539,7 +1562,7 @@ def _probe_ip_list(ips, host, label):
     返回 (code, all_codes)。全部失败时返回第一个非 000 码（更能说明问题）。
     """
     codes = []
-    for ip in ips[:3]:
+    for ip in ips[:5]:
         code = probe_http("https://%s/" % host, resolve="%s:443:%s" % (host, ip), timeout=8)
         codes.append((ip, code))
         if ok_code(code):
@@ -1655,7 +1678,7 @@ def probe_main_station(ctx, res):
     for key, ips, host in plan:
         if not isinstance(ips, list) or not ips:
             continue
-        code, _codes = _probe_ip_list(ips[:3], host, "主站 " + key)
+        code, _codes = _probe_ip_list(ips[:5], host, "主站 " + key)
         res["main_lines"][key] = code
 
 
@@ -2150,7 +2173,11 @@ def write_snap(ctx, direction, fallback_arrays):
     if ctx.cfg["dry_run"]:
         LOG.info("⚠ [DRY RUN] 将写快照 dir=%s 回退数组=%s", direction, json.dumps(fallback_arrays, ensure_ascii=False))
         return False
-    old = read_snap(ctx.ali)
+    try:
+        old = read_snap_strict(ctx.ali)
+    except Exception as e:
+        LOG.warning("⚠ 读取旧快照失败，放弃本次写入（避免抹掉其它目标的恢复目标）: %s", e)
+        return False
     # 2026-12-12 修复：逐键合并（本机 last_good 优先，缺失键沿用旧快照有效数组）。
     # 旧实现只要 fallback_arrays 非空就整体替换，部分键更新时会丢掉旧快照里的
     # starkeeper/www_oversea 恢复目标，恢复时无目标可用。
@@ -2523,7 +2550,8 @@ def update_target_stats(state, target_modes, target_verdicts):
         legacy_fails = legacy_streak = 0
     for target, mode in target_modes.items():
         if target not in stats:
-            same = legacy_mode == mode
+            # 单目标配置才迁移旧全局计数：双目标下旧 fails 是聚合值，播种会张冠李戴
+            same = legacy_mode == mode and len(target_modes) == 1
             stats[target] = {"mode": mode,
                              "fails": legacy_fails if same else 0,
                              "streak": legacy_streak if same else 0}
@@ -2856,6 +2884,25 @@ def run_tick(ctx):
         else:
             state["api_error_streak"] = 0
 
+        # 目标处于 backup/mixed 但快照缺对应主站 IP：恢复判定不可用，必须显式告警一次
+        missing_snap = []
+        for t in cfg["targets"]:
+            info = res["targets"].get(t) or {}
+            if info.get("mode") in ("backup", "mixed"):
+                keys = ("www.default", "www.oversea") if t == "www" else ("starkeeper",)
+                if not any(k in res["lines"] for k in keys):
+                    missing_snap.append(t)
+        if missing_snap:
+            if not state.get("snap_missing_alerted"):
+                state["snap_missing_alerted"] = True
+                ctx.alerts.send(
+                    "restore_gated", "[DR] ⚠ 快照缺少主站 IP，自动恢复不可用",
+                    "目标处于 backup/mixed 但 _dr-snap 无对应主站 IP: %s\n"
+                    "恢复判定无法运行；请人工补快照或在恢复后由下一次切换重新采集。"
+                    % ",".join(missing_snap))
+        else:
+            state.pop("snap_missing_alerted", None)
+
         # 契约 §4：mixed/empty 保持现状、不切换，但必须告警。
         # 只对「非预期」不健康线路告警：目标自身已是 backup/mixed 时其 lines 是主站
         # 路径，主站未恢复属预期，避免整段容灾期每 30 分钟误报（2026-09-12 缺陷 5）。
@@ -2883,9 +2930,9 @@ def run_tick(ctx):
                 maybe_switch(ctx, res)
             except Exception:
                 LOG.exception("❌ 切换流程异常（已兜底）")
-        elif any(v == "healthy" for v in (res.get("target_verdicts") or {}).values()):
-            # 2026-12-12：不再用聚合 verdict 闸住恢复——一个目标 unknown（快照缺键等）
-            # 不得永久阻断另一个已恢复健康的备站目标；maybe_restore 内部按目标判定。
+        if any(v == "healthy" for v in (res.get("target_verdicts") or {}).values()):
+            # 2026-12-13：恢复判定不依赖聚合 verdict——一个目标 unhealthy 不得让另一个
+            # 已恢复健康的备站目标永远卡在备站；maybe_restore 内部按目标判定。
             try:
                 maybe_restore(ctx, res)
             except Exception:

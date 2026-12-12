@@ -184,6 +184,11 @@ backup:  {"v":1,"ts":"...","who":"pi","seq":43,"verdict":"unhealthy","net":"ok",
 | B | `monitoring/pi-agent/**`（全部新建） |
 | C | `.github/workflows/failover-monitor.yml`、`.github/workflows/starkeeper-monitor.yml` |
 | D | `monitoring/scripts/update-dns.py`、`failover-dns.py`、`monitor_logger.py`、`report_mailer.py` |
+| E | `monitoring/ecs-node/ecs_dr.py`（2026-12 起的第三执行器：每 5 分钟全量探测，写 `_dr-ecs` 观测记录；观测记录不参与任何闸门） |
 | 主控 | `monitoring/DR-OBSERVER-CONTRACT.md`、`content/ops/**`、git 提交 |
+
+> 调度现实（2026-12-13 记录）：GitHub Actions 的 `*/5` schedule 实际被平台限流到约每天 1–3 次；
+> 分钟级连续判定以 ECS（5 分钟）与树莓派（30s tick / 5 分钟全探）为准。GH 侧的"连续 3 次"
+> 可能横跨数小时，读取 GH 的 `fails/healthy_streak` 时必须按"每个 GH run 一次确认"理解。
 
 只许改自己名下的文件；不得执行任何 git 命令；Python 目标版本 3.9+（不使用 `match` 等 3.10+ 语法）；树莓派侧脚本**只用标准库**。

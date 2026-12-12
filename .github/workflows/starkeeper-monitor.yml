@@ -147,20 +147,21 @@ jobs:
           NEW_FAILS=$FAILS
           NEW_STREAK=$STREAK
           NEW_MODE=$MODE
+          # 契约 §五.3：权威 mode 与文件旧 mode 不一致时计数归零。
+          # 必须在 health=unknown 分支之前比较——dr_mode 步骤无论健康与否都会把权威
+          # mode 回写状态文件，若该比较被放在健康分支内，unknown 轮会跳过归零，
+          # 故障前累积的 streak 被带入 backup 态（首轮健康即触发 restore，放大拉锯）。
+          if [ "$MODE" != "$FILE_MODE" ]; then
+            echo "::warning::权威推导 mode=$MODE 与文件旧 mode=$FILE_MODE 不一致 — fails/healthy_streak 归零"
+            FAILS=0
+            STREAK=0
+            NEW_FAILS=0
+            NEW_STREAK=0
+          fi
           if [ "$HEALTHY" = "unknown" ]; then
             # 查询/API 失败：冻结计数（等价于契约里的"查询失败 ≠ 无记录"）
             echo "::warning::健康检查查询失败 — 本轮冻结 fails/healthy_streak（保持 $NEW_MODE）"
           else
-            # 契约 §五.3 + 2026-09-12 演练缺陷 #4：权威推导 mode 与文件旧 mode 不一致（如树莓派
-            # 已切 CNAME 而云侧文件仍写 primary）时计数归零，防止 fails/healthy_streak 跨模式继承
-            # （备份模式第一轮就满足 streak>=3 会跳过"连续 3 次确认"立即恢复，放大拉锯风险）。
-            if [ "$MODE" != "$FILE_MODE" ]; then
-              echo "::warning::权威推导 mode=$MODE 与文件旧 mode=$FILE_MODE 不一致 — fails/healthy_streak 归零"
-              FAILS=0
-              STREAK=0
-              NEW_FAILS=0
-              NEW_STREAK=0
-            fi
             if [ "$MODE" = "mixed" ] || [ "$MODE" = "empty" ]; then
               # 契约 §四：mixed/empty 一律保持现状，不切换也不恢复，只告警（与 failover-monitor 一致）
               if [ "$HEALTHY" = "true" ]; then
@@ -218,7 +219,9 @@ jobs:
               raw = dr_board.read_record_value('_dr-snap')
               data = json.loads(raw or '')
               ts = dr_board.parse_ts((data or {}).get('ts'))
-              print(int(time.time() - ts) if ts else -1)
+              # dr_board.parse_ts 返回 datetime（不是 epoch）——必须 .timestamp() 后再做差，
+              # 否则 float - datetime 抛 TypeError、dwell 恒为 -1，自动恢复被永久禁用。
+              print(int(time.time() - ts.timestamp()) if ts else -1)
           except Exception:
               print(-1)
           PY

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -151,6 +152,18 @@ def manual_hold_active(now=None):
         return True, str(rec.get("reason") or rec.get("operationId") or "manual hold")
     except Exception as e:  # malformed JSON, permissions, bad timestamp
         return True, "hold file unreadable: %s" % e
+
+
+def _alert_sig(prefix, errors):
+    """告警去重签名：抹掉 RequestId/长数字等每轮变化的部分。
+
+    阿里云错误文本含唯一 RequestId（如 01A2684C-EF1B-...），直接拿来当签名会让
+    30 分钟 cooldown 永不命中，持续限流期间每 5 分钟重发告警。
+    """
+    joined = "|".join(sorted(errors))
+    joined = re.sub(r"[0-9A-Fa-f]{8,}", "<id>", joined)
+    joined = re.sub(r"\b\d{6,}\b", "<n>", joined)
+    return prefix + joined
 
 
 def notify_dedup(st, sig, title, body, cooldown=1800):
@@ -468,8 +481,18 @@ def probe_ip(ip, host):
         return ip, "000", int((time.monotonic() - t0) * 1000)
 
 
+def _code_ok(code):
+    """HTTP 码健康判据：2xx/3xx/4xx 视为可达；"000"（探测层不可达哨兵）必须排除。
+
+    2026-12-13 修复：int("000") == 0 < 500，旧判据把"整线全部超时"当成健康——
+    黑洞 IP 因此永远不会触发切换，恢复时还会把黑洞 IP 当"已验证"写回 DNS。
+    """
+    text = str(code)
+    return text.isdigit() and int(text) != 0 and int(text) < 500
+
+
 def probe_line(ips, host):
-    """并行探测一条线路的多个 IP；healthy=任一 <500。"""
+    """并行探测一条线路的多个 IP；healthy=任一 <500（排除 000）。"""
     if not ips:
         return {"healthy": False, "codes": {}, "best_ms": None, "present": False}
     codes = {}
@@ -477,9 +500,9 @@ def probe_line(ips, host):
     with ThreadPoolExecutor(max_workers=min(8, len(ips))) as ex:
         for ip, code, ms in ex.map(lambda x: probe_ip(x, host), ips):
             codes[ip] = code
-            if code.isdigit() and int(code) < 500 and (best is None or ms < best):
+            if _code_ok(code) and (best is None or ms < best):
                 best = ms
-    healthy = any(c.isdigit() and int(c) < 500 for c in codes.values())
+    healthy = any(_code_ok(c) for c in codes.values())
     return {"healthy": healthy, "codes": codes, "best_ms": best, "present": True}
 
 
@@ -580,21 +603,22 @@ def peer_verdict(name):
 
 # ───────────────────────── 完整探测 ─────────────────────────
 
-def _target_verdict(mode, codes, net, api_error=False):
-    """单个目标的判定：只依据该目标自己的探测结果（codes 为该目标全部线路码）。"""
+def _target_verdict(mode, line_healthy, net, api_error=False):
+    """单个目标的判定：按**线路**健康（任一 IP 可达即线路健康），与旧 probe_line 一致。
+
+    2026-12-13 修复：旧实现把单条 IP 的 000 当作整线不健康——IPv4/IPv6 或个别边缘
+    IP 抖动会把 streak 清零，连续 3 轮个别 IP 故障还可能误切备站（站点其实可用）。
+    """
     if api_error or net == "broken":
         return "unknown"
     if mode == "empty":
         return "unhealthy"          # 无记录 = 无法提供任何服务
     if mode == "unknown":
         return "unknown"
-    if not codes:
+    if not line_healthy:
         return "unknown"            # backup/mixed 但快照无对应 IP：无从判断
-    for c in codes.values():
-        text = str(c)
-        # "000" 是探测层约定的不可达哨兵值，不能按 HTTP 0 当作健康
-        if not (text.isdigit() and int(text) != 0 and int(text) < 500):
-            return "unhealthy"
+    if any(not ok for ok in line_healthy):
+        return "unhealthy"          # 任一线路所有 IP 都不可达
     return "healthy"
 
 
@@ -613,7 +637,9 @@ def update_target_stats(st, target_modes, target_verdicts):
         legacy_fails = legacy_streak = 0
     for target, mode in target_modes.items():
         if target not in stats:
-            same = legacy_mode == mode
+            # 只在单目标配置时迁移旧全局计数：旧 fails 是聚合值，双目标下无法区分
+            # 是 www 还是 starkeeper 贡献的，直接播种会张冠李戴。
+            same = legacy_mode == mode and len(target_modes) == 1
             stats[target] = {"mode": mode,
                              "fails": legacy_fails if same else 0,
                              "streak": legacy_streak if same else 0}
@@ -642,8 +668,14 @@ def peer_verdict_target(name, target):
     """目标感知的 peer 判定（契约 §三）：优先看 lines 里该目标的条目，缺失才回退 verdict。
 
     2026-12-12：旧恢复闸门读整条 verdict，任一目标不健康会阻断所有目标的恢复。
+    2026-12-13：读取失败（Throttling/网络）不再静默折叠成 absent——按 unknown 降级
+    放行，但必须留日志，避免"会签通道故障"被无声当成"对端不存在"。
     """
-    data = read_board(name)
+    try:
+        data = read_board(name, strict=True)
+    except Exception as e:
+        log("PEER-READ-FAIL %s（按 unknown 降级放行）: %s" % (name, e))
+        return "unknown"
     if not data:
         return "absent"
     ts = parse_ts(data.get("ts"))
@@ -732,10 +764,8 @@ def full_probe(st, live=True):
 
     target_verdicts = {}
     for target, lines in plans.items():
-        codes = {}
-        for key in lines:
-            codes.update((results.get(key) or {}).get("codes") or {})
-        target_verdicts[target] = _target_verdict(target_modes[target], codes, net)
+        line_healthy = [results[key]["healthy"] for key in lines if key in results]
+        target_verdicts[target] = _target_verdict(target_modes[target], line_healthy, net)
 
     # 记录最后一次健康的权威 IP（仅该目标 verdict=healthy、且不含备站 IP）；每线只留 2 个
     # 2026-12-12：必须按目标 verdict 判定——旧条件只用 net，探测全 000（黑洞/被墙）时
@@ -812,7 +842,7 @@ def verify_ips(ips, host):
     ok = []
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(ips)))) as ex:
         for ip, code, _ms in ex.map(lambda x: probe_ip(x, host), ips):
-            if code.isdigit() and int(code) < 500:
+            if _code_ok(code):
                 ok.append(ip)
     return ok
 
@@ -916,7 +946,7 @@ def maybe_switch(st, res, live):
     _mirror_stats(st)
     if errors:
         log("SWITCH-FAIL %s" % "; ".join(errors))
-        notify_dedup(st, "switch:" + "|".join(sorted(errors)),
+        notify_dedup(st, _alert_sig("switch:", errors),
                      "服务器故障: 容灾切换失败（可能半切）",
                      "目标: %s\n错误:\n  - %s\n已完成:\n  - %s\n请人工核对解析。"
                      % (",".join(targets), "\n  - ".join(errors), "\n  - ".join(changes) or "无"))
@@ -1021,7 +1051,7 @@ def maybe_restore(st, res, live):
 
     if errors and not changes:
         log("RESTORE-FAIL %s" % "; ".join(errors))
-        notify_dedup(st, "restore:" + "|".join(sorted(errors)),
+        notify_dedup(st, _alert_sig("restore:", errors),
                      "服务器故障: 容灾恢复失败",
                      "目标: %s\n错误:\n  - %s" % (",".join(targets), "\n  - ".join(errors)))
         return False
@@ -1035,7 +1065,7 @@ def maybe_restore(st, res, live):
     if errors:
         # 部分恢复：绝不发「已恢复主站」的成功通知，必须把失败目标写进告警
         log("RESTORE-PARTIAL %s" % "; ".join(errors))
-        notify_dedup(st, "restore-partial:" + "|".join(sorted(errors)),
+        notify_dedup(st, _alert_sig("restore-partial:", errors),
                      "服务器故障: 容灾恢复部分完成（存在未恢复目标）",
                      "目标: %s\n已完成:\n  - %s\n未完成/错误:\n  - %s\n请人工核对解析。"
                      % (",".join(targets), "\n  - ".join(changes) or "无",
@@ -1061,7 +1091,7 @@ def one_round(st, live):
         st["api_error_streak"] = int(st.get("api_error_streak", 0)) + 1
         n = st["api_error_streak"]
         msg = st.get("last_api_error", "")
-        fatal = "HTTP 4" in msg
+        fatal = "HTTP 4" in msg and "Throttling" not in msg
         if fatal or n == 2:
             notify("服务器故障: 容灾 API 异常，判定已冻结",
                    "权威记录查询连续 %d 轮失败，已停止切换/恢复判定。\n最近错误: %s"
@@ -1071,6 +1101,20 @@ def one_round(st, live):
         save_state(st)
         return False
     st.pop("api_error_streak", None)
+    # 契约 §四：mixed/empty 保持现状、不切换，但非预期的不健康必须告警（去重）。
+    if res["verdict"] == "unhealthy" and res["mode"] in ("mixed", "empty"):
+        expected = set()
+        for t, m in (res.get("target_modes") or {}).items():
+            if m in ("backup", "mixed"):
+                expected.update(("starkeeper",) if t == "starkeeper"
+                                else ("www.default", "www.oversea"))
+        bad = [k for k, v in (res.get("lines") or {}).items()
+               if k not in expected and not (v.get("healthy"))]
+        if bad:
+            notify_dedup(st, "mode-anomaly:" + ",".join(sorted(bad)),
+                         "服务器故障: 权威状态 %s 且存在不健康线路（按契约只告警不切换）"
+                         % res["mode"],
+                         "不健康(非预期)线路: %s\n详情见 /var/log/ecs-dr.log" % ",".join(sorted(bad)))
     switched = maybe_switch(st, res, live)
     restored = maybe_restore(st, res, live)
     save_state(st)
