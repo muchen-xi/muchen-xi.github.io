@@ -1120,5 +1120,11 @@
     "file": "2026-12-30.webp",
     "changed": false,
     "diff_pct": 0.61
+  },
+  {
+    "date": "2026-12-31",
+    "file": "2026-12-31.webp",
+    "changed": false,
+    "diff_pct": 0.92
   }
 ]
