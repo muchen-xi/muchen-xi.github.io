@@ -1177,9 +1177,10 @@
     "checks_missed": 1
   },
   "2027-01-02": {
-    "checks_total": 2,
+    "checks_total": 4,
     "checks_failed": 0,
     "backup_count": 0,
-    "restore_count": 0
+    "restore_count": 0,
+    "checks_missed": 1
   }
 }
